@@ -126,7 +126,9 @@ private fun GalKungalLinkedMoyu(workId: String, device: GalDownloadPlatform) {
     val context = LocalMangaContext.current
     var result by remember(context, workId, device) { mutableStateOf<Result<GalLinkedMoyu>?>(null) }
     var attempt by remember(context, workId, device) { mutableStateOf(0) }
-    LaunchedEffect(context, workId, device, attempt) {
+    val visible = LocalGalDetailReads.current
+    LaunchedEffect(context, workId, device, attempt, visible) {
+        if (!visible || result != null) return@LaunchedEffect
         val loaded = runPatchLookup(context, GalSource.KUNGAL) { readKungalLinkedPatches(context, workId, device) }
         ensureActive()
         result = loaded
@@ -159,7 +161,9 @@ private fun GalPatchProviderPane(provider: GalPatchProvider, query: GalPatchQuer
     var search by remember(context, provider, query) { mutableStateOf<Result<List<GalPatchWork>>?>(null) }
     var selectedId by remember(context, provider, query) { mutableStateOf<Long?>(null) }
     var attempt by remember(context, provider, query) { mutableStateOf(0) }
-    LaunchedEffect(context, provider, query, attempt) {
+    val visible = LocalGalDetailReads.current
+    LaunchedEffect(context, provider, query, attempt, visible) {
+        if (!visible || search != null) return@LaunchedEffect
         val found = findPatchWorks(context, provider, query)
         ensureActive()
         search = found
@@ -210,7 +214,9 @@ private fun GalPatchWorkResources(provider: GalPatchProvider, work: GalPatchWork
     val context = LocalMangaContext.current
     var resources by remember(context, provider, work, device) { mutableStateOf<Result<List<GalPatchResource>>?>(null) }
     var attempt by remember(context, provider, work, device) { mutableStateOf(0) }
-    LaunchedEffect(context, provider, work, device, attempt) {
+    val visible = LocalGalDetailReads.current
+    LaunchedEffect(context, provider, work, device, attempt, visible) {
+        if (!visible || resources != null) return@LaunchedEffect
         val loaded = readGalPatches(context, provider, work, device)
         ensureActive()
         resources = loaded

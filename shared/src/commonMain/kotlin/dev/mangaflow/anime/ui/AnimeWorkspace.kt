@@ -33,7 +33,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.compose.currentStateAsState
 import dev.chrisbanes.haze.HazeState
 import dev.mangaflow.anime.*
 import dev.mangaflow.anime.cloud.IndexState
@@ -237,22 +240,27 @@ internal fun AnimeWorkspace(
     returningToWorks: Boolean = false,
     homeAgendaEvent: AgendaEvent? = null,
 ) {
-    // Keep a running document scan mounted across search -> detail -> playback.
-    // The catalog composes no WebView until the index actually requests a read.
-    controller.cloud?.index?.documents?.let { documents ->
-        BuiltInResourceCatalog(documents)
-        LaunchedEffect(documents, active) {
-            if (active) documents.refreshBuiltIn()
-        }
+    val catalogueOwner = remember(controller) { Any() }
+    DisposableEffect(controller, active) {
+        if (active) controller.observeCatalogue(catalogueOwner, true)
+        onDispose { if (active) controller.observeCatalogue(catalogueOwner, false) }
     }
-    AnimeRatingHost(controller, backdrop, active,
-        listOf(navigationRequest, searchRequest, backRequest, requestedDestination)) {
-        AnimeWorkspaceContent(controller, backdrop, navigation, navigationVisible, modifier, active,
-            searchRequest, backRequest, browseRequest, onBrowseRequestConsumed, onPlaybackVisibility,
-            requestedDestination, navigationRequest, onDestinationChange, onOpenMangaDownloads, onNestedBackChange,
-            homeResumeId, onHomeResumeConsumed, onFullscreenOrientationChange, onNestedContentChange,
-            resumeFromHome, homeOnlineSubject, homeResumeProgress, homeContinuationId, onHomeOpenRejected, returningToWorks,
-            homeAgendaEvent)
+    // A drawer or predictive back gesture still shows the underlying artwork.
+    val lifecycle = LocalLifecycleOwner.current.lifecycle.currentStateAsState()
+    val started by remember(lifecycle) { derivedStateOf { lifecycle.value.isAtLeast(Lifecycle.State.STARTED) } }
+    // Only a submitted public title or a work lookup requests the document. The
+    // host survives search -> detail -> playback without starting a WebView at home.
+    if (started) controller.cloud?.index?.documents?.let { BuiltInResourceCatalog(it) }
+    CompositionLocalProvider(LocalAnimeWindowStarted provides started) {
+        AnimeRatingHost(controller, backdrop, active,
+            listOf(navigationRequest, searchRequest, backRequest, requestedDestination)) {
+            AnimeWorkspaceContent(controller, backdrop, navigation, navigationVisible, modifier, active,
+                searchRequest, backRequest, browseRequest, onBrowseRequestConsumed, onPlaybackVisibility,
+                requestedDestination, navigationRequest, onDestinationChange, onOpenMangaDownloads, onNestedBackChange,
+                homeResumeId, onHomeResumeConsumed, onFullscreenOrientationChange, onNestedContentChange,
+                resumeFromHome, homeOnlineSubject, homeResumeProgress, homeContinuationId, onHomeOpenRejected, returningToWorks,
+                homeAgendaEvent)
+        }
     }
 }
 
@@ -425,7 +433,7 @@ private fun AnimeWorkspaceContent(
         search.catalogProvider == AnimeDiscoveryProvider.DOUBAN && search.query.isNotBlank()) controller.cloud?.index else null
     val submittedTitle = search.query
     val serviceRevision = shareIndex?.changes?.collectAsStateWithLifecycle()?.value
-    val watchingShares = active && searchExpanded && browseCandidate == null && !tagSearchMode &&
+    val watchingShares = active && LocalAnimeWindowStarted.current && searchExpanded && browseCandidate == null && !tagSearchMode &&
         shareIndex != null && search.query == titleDraft.trim()
     var publicShares by remember(shareIndex, serviceRevision, search.query) {
         mutableStateOf(IndexState(busy = shareIndex != null))

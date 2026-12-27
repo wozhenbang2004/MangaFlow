@@ -43,6 +43,7 @@ import dev.mangaflow.ui.platform.*
 
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.currentCoroutineContext
+import dev.mangaflow.platform.monotonicTimeMillis
 import kotlinx.coroutines.flow.first
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.runtime.snapshotFlow
@@ -860,6 +861,7 @@ private class DrawerAction(val target: DrawerValue, val destination: Section? = 
     var revealGalStorage = false
     var rootCommitted by mutableStateOf(false)
     var pickedRow: SidebarDestination? = null
+    var zoneSelectionAt: Long? = null
 }
 
 /** Observe before the native drawer takes the event, without intercepting drags. */
@@ -1032,9 +1034,17 @@ fun MangaFlowApp(openUpdatesRequest: Int, openDownloadsRequest: Int, onRequestNo
     model: MangaViewModel = rememberMangaViewModel(), localVideoPath: String? = null, openAgendaRequest: Int = 0) {
     // The window publishes every resize step. Keep the app's subscriptions and route owners
     // in a separate restart scope, with exact sizes read only where a surface needs them.
+    LaunchedEffect(model.services) {
+        // Frame callbacks run before drawing. Allow one complete presentation opportunity
+        // before starting process-owned services that are unrelated to the initial route.
+        withFrameNanos { }
+        withFrameNanos { }
+        model.services.onWindowDrawn()
+    }
     val anime by model.services.initializedAnimeController.collectAsStateWithLifecycle()
-    val reading by model.reading.collectAsStateWithLifecycle()
-    AnimeMiniPlaybackHost(anime, reading != null) {
+    val readerSnapshot = model.reading.collectAsStateWithLifecycle()
+    val inReader by remember(readerSnapshot) { derivedStateOf { readerSnapshot.value != null } }
+    AnimeMiniPlaybackHost(anime, inReader) {
         MangaAdaptiveLayout {
             val window = rememberUpdatedState(LocalMangaWindow.current)
             val backdrop = rememberHazeState()
@@ -1043,7 +1053,7 @@ fun MangaFlowApp(openUpdatesRequest: Int, openDownloadsRequest: Int, onRequestNo
                 LocalDesktopSceneBackdrop provides backdrop.takeIf { platformKind == PlatformKind.DESKTOP },
             ) {
                 MangaFlowContent(openUpdatesRequest, openDownloadsRequest, onRequestNotifications, model,
-                    window, anime, localVideoPath, backdrop, openAgendaRequest)
+                    window, anime, localVideoPath, backdrop, openAgendaRequest, readerSnapshot)
             }
         }
     }
@@ -1055,6 +1065,7 @@ private fun MangaFlowContent(
     openUpdatesRequest: Int, openDownloadsRequest: Int, onRequestNotifications: () -> Unit,
     model: MangaViewModel, window: State<MangaWindowSize>, compactController: AnimeController?,
     localVideoPath: String?, drawerBackdrop: HazeState, openAgendaRequest: Int,
+    readerSnapshot: State<ReadingSession?>,
 ) {
     val wallpaperContext = LocalContext.current.applicationContext
     val experience = remember(wallpaperContext) { ExperiencePolicyStore.get(wallpaperContext) }
@@ -1065,6 +1076,7 @@ private fun MangaFlowContent(
         initialValue = experience.state.value.let { it.preferHighRefresh && it.refreshHz == null },
     )
     val experienceLifecycle = LocalLifecycleOwner.current.lifecycle
+    val zoneDraw = remember { ZoneDrawTiming() }
     val visibleReadingSync = model.services.lanReadingSync.takeIf { platformKind != PlatformKind.IOS }
     LaunchedEffect(experience, experienceLifecycle, visibleReadingSync) {
         experienceLifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -1072,6 +1084,7 @@ private fun MangaFlowContent(
             // A permission dialog, split screen or a desktop modal can take focus while the app is still visible.
             visibleReadingSync?.setForeground(true)
             try { awaitCancellation() } finally {
+                zoneDraw.cancel()
                 visibleReadingSync?.setForeground(false)
                 release()
             }
@@ -1096,7 +1109,7 @@ private fun MangaFlowContent(
     val metricState = remember(model) { MangaMetricState(model.metrics, model::retainMetrics, model::releaseMetrics) }
     val detail by model.detail.collectAsStateWithLifecycle()
     val authorWorks by model.authorWorks.collectAsStateWithLifecycle()
-    val reading by model.reading.collectAsStateWithLifecycle()
+    val reading by readerSnapshot
     val sourceManagement by model.sourceManagement.collectAsStateWithLifecycle()
     val sourceOperation by model.chapterSourceOperation.collectAsStateWithLifecycle()
     val sourceResumeChoice by model.sourceResumeChoice.collectAsStateWithLifecycle()
@@ -1104,19 +1117,18 @@ private fun MangaFlowContent(
     val account by model.account.collectAsStateWithLifecycle()
     val copyShelfSyncSnapshot = model.copyShelfSync.state.collectAsStateWithLifecycle()
     val copyShelfSync by copyShelfSyncSnapshot
-    val copyShelfDisplayCache by model.copyShelfSync.displayCache.collectAsStateWithLifecycle()
     val copyShelfOwner by remember(copyShelfSyncSnapshot) { derivedStateOf { copyShelfSyncSnapshot.value.owner } }
-    val siteSyncSnapshots = model.services.adultShelfSync.mapValues { (id, controller) ->
-        androidx.compose.runtime.key(id) { controller.state.collectAsStateWithLifecycle() }
-    }
     val copyShelfRemote by model.copyShelfRemote.collectAsStateWithLifecycle()
     val copyProgress by model.copyProgress.collectAsStateWithLifecycle()
     val adoptedResumeTargets by model.library.resumeTargets.collectAsStateWithLifecycle()
     var copySyncOpen by rememberSaveable { mutableStateOf(false) }
     var lanReadingSyncOpen by remember { mutableStateOf(false) }
     var mangaTrackingOpen by remember { mutableStateOf(false) }
-    val mangaTrackingState by model.services.mangaTracking.state.collectAsStateWithLifecycle()
-    val lanReadingSyncState by model.services.lanReadingSync.state.collectAsStateWithLifecycle()
+    // Peer discovery, transfer progress and the comparison table belong to the open sheet.
+    // Only a new invitation or a change to the settings badge affects the rest of the app.
+    val lan = model.services.lanReadingSync.state
+    val invitation by remember(lan) { lan.map { it.invitation }.distinctUntilChanged() }
+        .collectAsStateWithLifecycle(initialValue = lan.value.invitation)
     var shelfSyncSource by rememberSaveable { mutableStateOf<String?>(null) }
     var adultProgressOpen by remember { mutableStateOf(false) }
     var openWebDavSettings by remember { mutableStateOf(false) }
@@ -1145,6 +1157,9 @@ private fun MangaFlowContent(
     var galSearchRequest by rememberSaveable { mutableIntStateOf(0) }
     val galNavigation = remember { dev.mangaflow.galgame.GalNavigationState() }
     val restrictedMode = contentProfile == ContentProfile.RESTRICTED
+    val siteSyncSnapshots = if (!restrictedMode) emptyMap() else model.services.adultShelfSync.mapValues { (id, controller) ->
+        androidx.compose.runtime.key(id) { controller.state.collectAsStateWithLifecycle() }
+    }
     val animeMode = contentProfile == ContentProfile.ANIME
     var copyExploreOpen by rememberSaveable { mutableStateOf(false) }
     var copyExploreReturnManga by remember { mutableStateOf<Manga?>(null) }
@@ -1495,6 +1510,7 @@ private fun MangaFlowContent(
             rootOpacity.snapTo(1f)
             return@LaunchedEffect
         }
+        zoneDraw.cancel()
         try {
             if (action.destination != null || action.profile != null || action.target == DrawerValue.Open || action.openToday) {
                 todayOpen = false
@@ -1522,10 +1538,9 @@ private fun MangaFlowContent(
             } else rememberedSection
             val destinationSection = (destination ?: restoredSection)?.takeIf { it.availableIn(destinationProfile) }
                 ?: destinationProfile.homeSection()
-            // Closing a manga detail updates the model before the collected frame changes.
-            fun rootAvailable() = if (action.revealUpdates || (desktop && destinationSection == Section.NOVEL))
-                model.reading.value == null && model.detail.value == null
-            else reading == null && detail == null
+            // Closing a detail updates the model before the collected frame changes.
+            // Recheck the live owners after suspending as another detail can also have opened.
+            fun rootAvailable() = model.reading.value == null && model.detail.value == null
             val changesRoot = (destinationProfile != contentProfile || destinationSection != section) && rootAvailable()
             if (changesRoot) {
                 // Show the selection before moving its surface. Never wait for a whole spring.
@@ -1537,6 +1552,12 @@ private fun MangaFlowContent(
                 // A click commits its content scope before the shared foreground settles.
                 ordinaryBrowse.setActive(destinationProfile == ContentProfile.ORDINARY)
                 scopedBrowse.setActive(destinationProfile == ContentProfile.RESTRICTED && destinationSection == Section.DISCOVER)
+                if (experienceLifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                    action.zoneSelectionAt?.let { start ->
+                        zoneDraw.begin(Frame.Root(destinationSection, destinationProfile.key).key, start)
+                        action.zoneSelectionAt = null
+                    }
+                }
                 destinationState.value = destinationSection.name
                 profileName = destinationProfile.name
             }
@@ -1857,7 +1878,12 @@ private fun MangaFlowContent(
     } }
     // A zone selects a medium, not simply a storage profile. Both devices can restore
     // a shelf in that medium, but must not reopen another medium or its settings.
+    fun zoneStart(target: ContentModule): Long? =
+        if (restrictedMode || target == ContentModule.ADULT || target == owningModule || rootPage.module == null) null
+        else monotonicTimeMillis()
     fun selectZone(target: ContentModule) {
+        val start = zoneStart(target)
+        val previous = drawerAction
         rootTrail.cancelReplay()
         when {
             desktop && target == rootPage.module && section == Section.ACCOUNT -> changeSection(Section.LIBRARY)
@@ -1873,6 +1899,7 @@ private fun MangaFlowContent(
                 commitProfile(target.profile, Section.DISCOVER)
             else -> commitProfile(target.profile)
         }
+        if (drawerAction !== previous) drawerAction?.zoneSelectionAt = start
     }
     val desktopZones = if (desktop) zones.map { module ->
         val label = if (module == ContentModule.ADULT) "成人漫画" else module.title
@@ -1916,9 +1943,9 @@ private fun MangaFlowContent(
     )
     if (!restrictedMode && lanReadingSyncOpen) LanReadingSyncSheet(
         controller = model.services.lanReadingSync, onDismiss = { lanReadingSyncOpen = false })
-    LanReadingInvitationDialog(lanReadingSyncState.invitation, model.services.lanReadingSync::answerInvitation)
+    LanReadingInvitationDialog(invitation, model.services.lanReadingSync::answerInvitation)
     MangaTrackingSheet(visible = mangaTrackingOpen && !restrictedMode,
-        state = mangaTrackingState, controller = model.services.mangaTracking,
+        controller = model.services.mangaTracking,
         onContinueRead = { manga, chapter ->
             mangaTrackingOpen = false
             model.continueTrackedManga(manga, chapter)
@@ -2115,6 +2142,7 @@ private fun MangaFlowContent(
         if (!canSelectDrawer() || drawerAction?.pickedRow == destination) return@selectDrawer
         val module = destination.module
         if (module != null && destination in moduleShortcuts) {
+            val start = zoneStart(module)
             rootTrail.cancelReplay()
             if (destination == currentModule && section == module.section) {
                 drawerAction = DrawerAction(DrawerValue.Closed).also { it.pickedRow = destination }
@@ -2126,6 +2154,7 @@ private fun MangaFlowContent(
             }
             feedback.perform(FeelEvent.Selection)
             openContentModule(module)
+            drawerAction?.zoneSelectionAt = start
         } else if (destination in profileSections) {
             if ((pendingSidebarDestination ?: highlightedSection) != destination)
                 feedback.perform(FeelEvent.Selection)
@@ -3303,6 +3332,7 @@ private fun MangaFlowContent(
                         val discoveryToolsReserve = 104.dp
                         val discoveryActionsWidth = if (restrictedMode || ordinaryHistory.isNotEmpty()) discoveryToolsReserve else 60.dp
                         CatalogueViewport(Modifier
+                            .then(if (current.key == frame.key) zoneDraw.observe(current.key) else Modifier)
                             .screenFitViewport()
                             .then(contentBounds).fillMaxSize().align(Alignment.TopCenter).graphicsLayer {
                             // Only the incoming foreground settles; the real backdrop never disappears.
@@ -3558,8 +3588,11 @@ private fun MangaFlowContent(
                                         val verifiedCopyShelf = syncOwnsCopyShelf && copyShelfSync.favoritesReady
                                         val hasRenderedCompleteCopyShelf = verifiedCopyShelf &&
                                             (!copyShelfSync.projecting || copyShelfSync.cloudFavorites.isNotEmpty())
-                                        val cachedCopyShelf = if (hasRenderedCompleteCopyShelf) null
-                                            else model.copyShelfSync.displayFavoritesFor(copyShelfDisplayCache, copyOwner)
+                                        val cachedCopyShelf = if (hasRenderedCompleteCopyShelf || copyOwner == null) null
+                                            else {
+                                                val cache by model.copyShelfSync.displayCache.collectAsStateWithLifecycle()
+                                                model.copyShelfSync.displayFavoritesFor(cache, copyOwner)
+                                            }
                                         val copyComplete = verifiedCopyShelf && cachedCopyShelf == null
                                         val liveCopyShelf = when {
                                             copyOwner == null -> emptyList()
@@ -3757,7 +3790,9 @@ private fun MangaFlowContent(
                                                 if (contentProfile == ContentProfile.RESTRICTED) ContentProfile.RESTRICTED else ContentProfile.ORDINARY)
                                         },
                                         onOpenLanReadingSync = if (!restrictedMode) ({ lanReadingSyncOpen = true }) else null,
-                                        lanReadingConflictCount = if (!restrictedMode) lanReadingSyncState.conflicts.size else 0,
+                                        lanReadingConflictCount = if (restrictedMode) 0 else remember(lan) {
+                                            lan.map { it.conflicts.size }.distinctUntilChanged()
+                                        }.collectAsStateWithLifecycle(initialValue = lan.value.conflicts.size).value,
                                         onOpenMangaTracking = if (!restrictedMode) ({
                                             model.services.mangaTracking.openWork(null)
                                             mangaTrackingOpen = true

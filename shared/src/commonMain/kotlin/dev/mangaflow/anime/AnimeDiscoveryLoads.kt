@@ -229,6 +229,7 @@ internal class AnimeDiscoveryLoads(
 
     private fun slot(key: String): Slot? {
         val query = currentFeed(key)?.query ?: return null
+        if (visibleFeeds[key]?.query != query) return null
         slots[key]?.takeIf { it.query == query && it.cacheEpoch == repository.cacheEpoch }?.let { return it }
         reset(key)
         val queries = listOf(query.copy(combined = false)) + listOfNotNull(animeDiscoveryPeerQuery(query))
@@ -296,6 +297,22 @@ internal class AnimeDiscoveryLoads(
             source.feed = transform(source.feed)
             publish(key, slot)
         }
+        // Let one dispatched read finish so a late success or provider cooldown is
+        // retained. Never go from disk to network, or request a further page of a
+        // range refresh, for a hidden tab. Partial ranges must not replace the list.
+        fun canContinueRead(): Boolean {
+            if (!ownsRequest()) return false
+            if (visibleFeeds[key]?.query == slot.query) return true
+            if (recoveryRequest != null) rememberRecovery(key, source, recoveryRequest)
+            update { feed ->
+                feed.copy(loading = false, loadingMore = false, retryScheduled = false, retryAttempt = 0,
+                    error = if (paging) feed.error else recoveryRequest?.error ?: before.error,
+                    moreError = if (paging) recoveryRequest?.error ?: before.moreError else before.moreError,
+                    retryNotBeforeMillis = before.retryNotBeforeMillis, failureStatus = before.failureStatus,
+                    reconnectRequest = before.reconnectRequest)
+            }
+            return false
+        }
         val job = scope.launch(start = CoroutineStart.LAZY) {
             var cancelled = false
             try {
@@ -319,13 +336,14 @@ internal class AnimeDiscoveryLoads(
                     update { it.copy(items = preview.items, page = preview.page, hasMore = preview.hasMore,
                         fetchedAt = preview.fetchedAt) }
                 }
+                if (fresh == null && !canContinueRead()) return@launch
                 var result = fresh ?: repository.browse(query, page.toInt(), forceRefresh = force, route = routeResult.getOrThrow())
                 check(result.page == page.toInt()) { "来源返回了不同的页码。" }
                 val replacement = result.items.toMutableList()
                 var fetchedAt = result.fetchedAt
                 // Revalidate the loaded range as one snapshot; an incomplete refresh keeps the old range.
                 while (!paging && result.hasMore && result.page.toLong() < lastPage) {
-                    if (!ownsRequest()) return@launch
+                    if (!canContinueRead()) return@launch
                     val nextPage = result.page + 1
                     result = repository.browse(query, nextPage, forceRefresh = force, route = routeResult.getOrThrow())
                     check(result.page == nextPage) { "来源返回了不同的页码。" }

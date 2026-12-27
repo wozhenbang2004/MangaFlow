@@ -135,14 +135,13 @@ internal fun GalDownloadQueue(
 ) {
     val downloads = library.downloads
     val device = currentGalDownloadPlatform
-    val libraryGames = library.items.orEmpty()
-    val installed = remember(libraryGames) { libraryGames.associateBy(GalGame::id) }
+    val snapshot = library.browseSnapshot
+    val installed = snapshot.byId
     val ready = library.loaded && !library.unreadable
-    val hidden = remember(library, libraryGames) { library.DiscoveryLookup(libraryGames.filter(GalGame::hidden)) }
-    val restricted = remember(downloads.states, installed, enabledSources, ready, hidden) {
+    val restricted = remember(downloads.states, snapshot, enabledSources, ready) {
         downloads.states.filterValues { state ->
             val record = state.installedGameId?.let(installed::get)
-            !ready || state.work?.let { it.source !in enabledSources || hidden.mayContain(it) } == true ||
+            !ready || state.work?.let { it.source !in enabledSources || snapshot.lookup.mayContainHidden(it) } == true ||
                 record != null && (record.hidden || !record.sourcesAvailable(enabledSources))
         }.keys
     }

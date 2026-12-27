@@ -187,12 +187,7 @@ import dev.mangaflow.ui.requestSearchFocus
 import dev.mangaflow.ui.searchKeyboardVisible
 import dev.mangaflow.ui.dismissSearchKeyboardOnScroll
 import dev.mangaflow.ui.useLandscapeDestinationTabs
-import coil3.decode.DataSource
-import coil3.compose.rememberAsyncImagePainter
-import coil3.request.ImageRequest
-import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.PlatformKind
-import dev.mangaflow.platform.imagePlatformContext
 import dev.mangaflow.platform.platformKind
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.rememberHazeState
@@ -2238,7 +2233,6 @@ internal fun galSceneArtworkFillsFrame(imageRatio: Float, frameRatio: Float, inP
 private fun GalStageBackdrop(game: GalGame, tileInput: GalTileInput, wide: Boolean, compactLandscape: Boolean, collectionPreview: Boolean,
     highContrast: Boolean, modifier: Modifier, admit: Boolean = true, discovery: Boolean = false, tone: GalDiscoveryTone? = null) {
     val motion = LocalMotionEnabled.current && !LocalPlatformAccessibilityPreferences.current.touchExploration
-    val context = LocalMangaContext.current
     val visible = LocalGalFeatureVisible.current
     BoxWithConstraints(modifier.clip(RectangleShape).drawWithCache {
         val field = Brush.radialGradient(
@@ -2318,17 +2312,9 @@ private fun GalStageBackdrop(game: GalGame, tileInput: GalTileInput, wide: Boole
             return@BoxWithConstraints
         }
         val revision = picture.revision
-        val request = remember(context, picture, source, targetWidth, targetHeight, revision) {
-            picture.request(ImageRequest.Builder(imagePlatformContext(context)).size(targetWidth, targetHeight), source)
-        }
-        key(picture, request, revision) {
+        key(picture, source, revision) {
             var fromMemory by remember { mutableStateOf(false) }
-            rememberAsyncImagePainter(request, contentScale = ContentScale.Fit, onSuccess = { result ->
-                val image = result.result.image
-                fromMemory = result.result.dataSource == DataSource.MEMORY_CACHE
-                picture.accept(source, revision, result.painter, image.width, image.height,
-                    detailImage = image.takeIf { discovery })
-            }, onError = { picture.reject(source, revision) })
+            picture.LoadScene(targetWidth, targetHeight, forTone = discovery) { fromMemory = it }
             val delivered = picture.decoded
             val arrival = animateFloatAsState(if (delivered != null) 1f else 0f,
                 if (motion && !fromMemory) tween(MangaMotion.Content, easing = MangaMotion.EnterEasing) else snap(),

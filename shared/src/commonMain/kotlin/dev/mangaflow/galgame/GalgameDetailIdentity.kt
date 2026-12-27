@@ -310,7 +310,7 @@ internal fun GalLocalIdentity(
             GalCoverState(GalCoverImages(game.cover, game.artwork), wide = false)
         }
         val art = if (available && (showCover || profileVisible)) rememberGalDetailArt(picture,
-            maxOf(width, 148.dp), maxOf(width * 1.44f, 212.dp)) else null
+            maxOf(width, 148.dp), maxOf(width * 1.44f, 212.dp), LocalGalDetailReads.current) else null
         val interactive = enabled && !profileVisible
         val owner = "${game.id}:${game.addedAt}"
         val alternate = remember(game.title, game.aliases) {

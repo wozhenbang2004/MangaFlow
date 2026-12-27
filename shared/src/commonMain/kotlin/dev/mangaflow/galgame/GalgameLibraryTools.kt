@@ -229,8 +229,9 @@ internal class GalLibraryMatches(val games: List<GalGame>, val hasVisibleMatch: 
 
 /** Keep only one sorted scope and its most recent refinement per fixed destination.
  * The main thread publishes completed work. Nothing here owns a job, UI or painter. */
-internal class GalLibrarySnapshot(val items: List<GalGame>) {
-    val byId by lazy { items.associateBy(GalGame::id) }
+internal class GalLibrarySnapshot(library: GalGameLibrary, val items: List<GalGame>) {
+    val lookup = library.DiscoveryLookup(items)
+    val byId get() = lookup.byId
     private val panes = mutableMapOf<GalView, GalLibraryPane>()
 
     fun pane(view: GalView, base: GalLibraryFilter, order: GalRecentScope): GalLibraryPane =

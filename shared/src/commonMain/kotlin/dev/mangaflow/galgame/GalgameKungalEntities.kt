@@ -23,7 +23,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import coil3.compose.AsyncImage
 import dev.mangaflow.anime.sources.AnimeSourceStage
 import dev.mangaflow.anime.sources.animePublicUrl
 import dev.mangaflow.anime.sources.objects
@@ -36,6 +35,7 @@ import dev.mangaflow.platform.PlatformContext
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.platform.PlatformNotices
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ensureActive
 
 private val galKungalEntitySite = animePublicUrl("https://www.kungal.com/")
 private val galKungalEntityCursor = Regex("cur_[A-Za-z0-9_-]{1,508}")
@@ -251,33 +251,39 @@ internal fun GalKungalEntityPage(url: String, onWork: (GalOnlineGame) -> Unit, o
     val context = LocalMangaContext.current
     val openWebsite = LocalGalWebsiteOpener.current
     var profile by remember(context, entity) { mutableStateOf<KungalEntityProfile?>(null) }
-    var profileError by remember(context, entity) { mutableStateOf(false) }
     var profileAttempt by remember(context, entity) { mutableStateOf(0) }
+    var profileError by remember(context, entity, profileAttempt) { mutableStateOf(false) }
     var position by remember(context, entity) { mutableStateOf(KungalEntityPosition()) }
     var positions by remember(context, entity) { mutableStateOf(listOf(KungalEntityPosition())) }
     var page by remember(context, entity) { mutableStateOf<KungalEntityPage?>(null) }
     var workCount by remember(context, entity) { mutableStateOf<Int?>(null) }
     var countIsLowerBound by remember(context, entity) { mutableStateOf(false) }
-    var worksLoading by remember(context, entity) { mutableStateOf(true) }
-    var worksError by remember(context, entity) { mutableStateOf(false) }
     var worksAttempt by remember(context, entity) { mutableStateOf(0) }
+    var worksLoading by remember(context, entity, position, worksAttempt) { mutableStateOf(true) }
+    var worksError by remember(context, entity, position, worksAttempt) { mutableStateOf(false) }
+    val visible = LocalGalDetailReads.current
 
-    LaunchedEffect(context, entity, profileAttempt) {
-        profileError = false
+    LaunchedEffect(context, entity, profileAttempt, visible) {
+        if (!visible || profile != null || profileError) return@LaunchedEffect
         try {
-            profile = readKungalEntity(context, entity)
+            check(!galOffline(context))
+            val result = withGalReadLimit(GalSource.KUNGAL) { readKungalEntity(context, entity) }
+            ensureActive()
+            profile = result
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
+            ensureActive()
             profileError = true
         }
     }
-    LaunchedEffect(context, entity, position, worksAttempt) {
+    LaunchedEffect(context, entity, position, worksAttempt, visible) {
+        if (!visible || !worksLoading) return@LaunchedEffect
         val requested = position
-        worksLoading = true
-        worksError = false
         try {
-            val result = readKungalEntityWorks(context, entity, requested)
+            check(!galOffline(context))
+            val result = withGalReadLimit(GalSource.KUNGAL) { readKungalEntityWorks(context, entity, requested) }
+            ensureActive()
             val cursor = result.next?.cursor
             check(cursor == null || positions.take(requested.page).none { it.cursor == cursor }) { "鲲站返回了重复的翻页位置。" }
             if (result.total != null) {
@@ -288,10 +294,10 @@ internal fun GalKungalEntityPage(url: String, onWork: (GalOnlineGame) -> Unit, o
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
+            ensureActive()
             worksError = true
-        } finally {
-            worksLoading = false
         }
+        worksLoading = false
     }
 
     fun open(pageUrl: String, title: String) {
@@ -309,7 +315,7 @@ internal fun GalKungalEntityPage(url: String, onWork: (GalOnlineGame) -> Unit, o
                 val count = workCount?.let { "$it${if (countIsLowerBound) "+" else ""}" }
                 Text(listOfNotNull(entity.kind.worksTitle, count).joinToString(" · "), style = MaterialTheme.typography.titleMedium)
                 val currentPage = page?.takeIf { it.position == position }
-                val works = currentPage?.works.orEmpty().distinctBy { it.game.stageId }
+                val works = remember(currentPage) { currentPage?.works.orEmpty().distinctBy { it.game.stageId } }
                 if (!worksLoading && !worksError) works.forEach { row -> key(row.game.stageId) { KungalEntityWorkRow(row, onWork) } }
                 when {
                     worksLoading -> Text("正在加载作品…", style = MaterialTheme.typography.bodySmall)
@@ -338,7 +344,7 @@ internal fun GalKungalEntityPage(url: String, onWork: (GalOnlineGame) -> Unit, o
 private fun KungalEntityProfileContent(profile: KungalEntityProfile, onLink: (String, String) -> Unit) {
     if (profile.images.isNotEmpty()) Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         profile.images.forEach { image ->
-            AsyncImage(model = image, contentDescription = profile.name, contentScale = ContentScale.Fit,
+            GalDetailImage(model = image, description = profile.name, contentScale = ContentScale.Fit,
                 modifier = Modifier.width(110.dp).height(132.dp).clip(RoundedCornerShape(12.dp)))
         }
     }
@@ -358,7 +364,7 @@ private fun KungalEntityWorkRow(row: KungalEntityWork, onWork: (GalOnlineGame) -
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             row.game.cover?.let { cover ->
-                AsyncImage(model = cover, contentDescription = null, contentScale = ContentScale.Crop,
+                GalDetailImage(model = cover, description = null, contentScale = ContentScale.Crop,
                     modifier = Modifier.width(46.dp).height(58.dp).clip(RoundedCornerShape(6.dp)))
             }
             Column(Modifier.weight(1f)) {

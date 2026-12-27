@@ -107,6 +107,13 @@ internal data class AnimeLibraryState(
         return legacyResumeOffsets[episodeId]?.takeIf { it.subjectId == subjectId }
     }
 
+    // The library observer and every work opening share this proof. A detail change
+    // cannot invalidate explicit ownership, but a new immutable store snapshot can.
+    val directProgress by lazy {
+        progress.values.all { row -> row.subjectId.isNotBlank() && row.subjectId in entries &&
+            row.updatedAt > (clearedHistoryAt[row.subjectId] ?: -1L) }
+    }
+
     // Build the legacy claims once per snapshot, including ambiguous claims. Never choose a
     // work by the order of its entry or remove a shared legacy key on behalf of one work.
     val unassignedEpisodes by lazy { progress.filterValues { it.subjectId.isBlank() }.keys }

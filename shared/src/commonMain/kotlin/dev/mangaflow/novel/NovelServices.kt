@@ -20,6 +20,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -165,6 +166,21 @@ internal class NovelServices(context: PlatformContext, private val scope: Corout
     // cursor on all reading surfaces. Only mounted personal views need per-chapter previews.
     val displayProgress = combine(library.state, pending) { _, _ -> currentProgress() }
         .distinctUntilChanged().flowOn(Dispatchers.Default).conflate()
+    // A completed download or bookmark edit need not scan the history again.
+    // Compare just the inputs used by currentFor(), without holding old archives.
+    private class RecentInputs(snapshot: NovelLibraryState) {
+        val rows = snapshot.progress
+        val revisions = snapshot.positionRevisions
+        val epoch = snapshot.restoreEpoch
+        val unavailable = snapshot.readUnavailable
+    }
+    private val recentChanges = library.state.map { RecentInputs(it) }.distinctUntilChanged { before, after ->
+        before.rows === after.rows && before.revisions === after.revisions &&
+            before.epoch == after.epoch && before.unavailable == after.unavailable
+    }
+    fun displayEditionProgress(owners: Set<NovelBookKey>) =
+        combine(recentChanges, pending) { _, _ -> editionProgress(owners) }
+            .distinctUntilChanged().flowOn(Dispatchers.Default).conflate()
     val displayLibrary = combine(library.state, pending) { _, _ -> readingSnapshot() }
         .distinctUntilChanged().flowOn(Dispatchers.Default).conflate()
 
@@ -198,6 +214,33 @@ internal class NovelServices(context: PlatformContext, private val scope: Corout
         val saves = queued.currentFor(stored)
         if (saves.isEmpty()) return stored.progress
         return mergeRecent(saves.map { it.point }, stored.progress)
+    }
+
+    /** An open edition needs a single recent cursor, including its outgoing queued write.
+     * Resolve the key first. A mismatched new edition must not uncover an older saved cursor. */
+    fun recentFor(owner: NovelBookKey): NovelCheckpoint? {
+        val queued = pending.value
+        val stored = library.state.value
+        if (stored.readUnavailable) return null
+        return queued.currentFor(stored).firstOrNull { it.key.owner == owner }?.point
+            ?: stored.progress.firstOrNull { it.book.id == owner.id && it.book.sourceId == owner.sourceId }
+    }
+
+    /** Detail and version choices need at most one record per offered edition.
+     * Preserve the pending-first order without allocating a copy of unrelated history. */
+    fun editionProgress(owners: Set<NovelBookKey>): List<NovelCheckpoint> {
+        if (owners.size == 1) return listOfNotNull(recentFor(owners.first()))
+        val queued = pending.value
+        val stored = library.state.value
+        if (stored.readUnavailable || owners.isEmpty()) return emptyList()
+        val needed = owners.toMutableSet()
+        return buildList {
+            for (save in queued.currentFor(stored)) if (needed.remove(save.key.owner)) add(save.point)
+            for (point in stored.progress) {
+                if (needed.isEmpty()) break
+                if (needed.remove(point.book.key)) add(point)
+            }
+        }
     }
 
     // A turn only needs two cursors. Avoid copying the full chapter history on

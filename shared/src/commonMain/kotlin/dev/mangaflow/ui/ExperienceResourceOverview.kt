@@ -9,6 +9,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -256,6 +257,16 @@ internal fun ExperienceDeviceDetails(usage: ExperienceUsage) {
         if (it >= 1_000_000_000L) ((it / 1_000_000_000.0 * 100).roundToInt() / 100.0).toString() + " GHz"
         else (it / 1_000_000L).toString() + " MHz"
     } ?: "—")
+    val draws by ZoneDrawTiming.milliseconds.collectAsStateWithLifecycle()
+    if (draws.isNotEmpty()) {
+        val sorted = remember(draws) { draws.sorted() }
+        val mid = sorted.size / 2
+        val typical = sorted[(sorted.size - 1) / 2] + (sorted[mid] - sorted[(sorted.size - 1) / 2]) / 2
+        ResourceValue(Icons.Outlined.Speed, "切区首绘 · 最近一次", "${draws.last()} ms")
+        Text("近 ${draws.size} 次中位数 ${typical} ms，最长 ${sorted.last()} ms。" +
+            "从选择专区计到页面首次绘制，包含初次进入和再次进入，内容可能仍在加载。仅保留本次运行最近 20 次耗时。",
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
     ResourceValue(Icons.Outlined.Memory, "RAM · 可用 / 总量",
         resourceBytes(r.availableMemoryBytes) + " / " + resourceBytes(r.totalMemoryBytes))
     ResourceValue(Icons.Outlined.Memory, "内存压力", when (r.memoryPressure) {

@@ -522,7 +522,8 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
     private val projectionSaveLock = Mutex()
 
     init {
-        showBrowse(_browse.value)
+        // The window can restore directly into a different workspace. Entering discovery
+        // owns its first cache read and network job, even after a process recreation.
         restoreAccount()
         viewModelScope.launch {
             copyExplore.state.map { SearchTagDirectory(it.themes, it.directoryLoading, it.themeError,
@@ -1010,15 +1011,22 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
         typingDelay = null
         val awaitingInput = configured.isSearch && !configured.hasSearchInput
         val memory = if (awaitingInput) null else browseCache.cached(configured.cacheKey)
+        val memoryFresh = memory?.reusable() == true
         _browse.value = when {
             awaitingInput -> configured.copy(loading = false, refreshing = false, loadingMore = false,
                 items = emptyList(), sourceMatches = emptyMap(), sourceChoiceIds = emptySet(),
                 searchSources = emptyMap(), sourceNextPages = emptyMap(), hasMore = false, error = null, failedPage = null)
-            memory != null -> memory.restoreForSelection(configured, memory.reusable())
+            memory != null -> memory.restoreForSelection(configured, memoryFresh)
             else -> configured
         }
         if (configured.searchTarget == SearchTarget.TAG) loadSearchTagDirectories()
         if (awaitingInput) return
+        // The synchronous hit already installed this exact selection. Do not project
+        // all sources again on Main or schedule a second hydration of the same snapshot.
+        if (memoryFresh && memory != null) {
+            if (confirmCopyGroupTerm) rememberConfirmedCopyGroupResult(configured, memory.items.any { it.sourceId == "copy" })
+            return
+        }
         val submit = if (debounce) CompletableDeferred<Unit>() else null
         val typingStarted = monotonicTimeMillis()
         typingDelay = submit
@@ -1130,6 +1138,10 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
     internal fun revalidateDiscoveryOnEntry() {
         val state = _browse.value
         if (state.isSearch || browseJob?.isActive == true) return
+        if (browseRequestId == 0L) {
+            showBrowse(state)
+            return
+        }
         // Re-entering a failed feed must not discard a failed continuation cursor or
         // issue a fresh range of requests whenever the user comes back from a book.
         val interruption = interruptedFeed
@@ -2626,8 +2638,8 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
         else (_detail.value?.takeIf { it.manga.id == work.id }?.reviews.orEmpty() + reviews.cachedSources(work))
             .filter { it.status == ReviewStatus.READY }.distinct()
 
-    private fun sourceAliases(work: Manga): List<String> =
-        (work.alternativeTitles + sourceIdentityReviews(work).flatMap { it.aliases + it.matchedTitle })
+    private fun sourceAliases(work: Manga, ready: List<ReviewSource> = sourceIdentityReviews(work)): List<String> =
+        (work.alternativeTitles + ready.flatMap { it.aliases + it.matchedTitle })
             .filter(String::isNotBlank).distinct()
 
     private fun isAdultSource(sourceId: String): Boolean =
@@ -2638,7 +2650,7 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
         if (work.sourceId == "catalog") return
         if (!metadataOnly) services.sourceChecks.watch(work)
         val ready = sourceIdentityReviews(work)
-        val aliases = sourceAliases(work)
+        val aliases = sourceAliases(work, ready)
         val ids = (work.externalIds.toList() + ready.flatMap { source ->
             source.externalIds.toList() + listOf(source.id to source.subjectId)
         }).filter { it.second.isNotBlank() }.groupBy({ (provider, _) ->

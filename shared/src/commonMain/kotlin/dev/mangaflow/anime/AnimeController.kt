@@ -198,6 +198,29 @@ internal data class AnimeOpeningOffer(
 
 private val animeShelfOrder = compareByDescending<AnimeLibraryEntry> { it.pinned }.thenByDescending { it.updatedAt }
 
+private class AnimeShelfProjection(
+    val rows: List<AnimeLibraryEntry>,
+    val resume: AnimeLibraryEntry?,
+    val progress: Map<String, AnimeWatchProgress>?,
+)
+
+/** The selected group must contain 1..count exactly once. Never use a maximum
+ * episode number or round a special episode into the regular catalogue. */
+private fun AnimeSourceCatalog.verifiedMainEpisodeCount(group: String?): Int? {
+    if (group == null || notice != null) return null
+    val count = episodes.count { it.group == group && it.kind == AnimeEpisodeKind.MAIN }
+    if (count <= 1) return null
+    val seen = BooleanArray(count)
+    for (episode in episodes) {
+        if (episode.group != group || episode.kind != AnimeEpisodeKind.MAIN) continue
+        val number = episode.number ?: return null
+        val ordinal = number.toInt()
+        if (ordinal !in 1..count || ordinal.toDouble() != number || seen[ordinal - 1]) return null
+        seen[ordinal - 1] = true
+    }
+    return count
+}
+
 /** A playback checkpoint normally replaces one entry in place. Retain the stable ordering
  * of unchanged rows. A new map order, batch update or tie needs the store's encounter order. */
 private fun orderAnimeShelf(
@@ -235,7 +258,9 @@ private fun orderAnimeShelf(
 class AnimeController(private val context: PlatformContext, private val scope: CoroutineScope,
     downloadStore: () -> dev.mangaflow.anime.downloads.AnimeDownloadStore,
     videoPreparationStore: () -> VideoPreparationStore) {
+    private val experience = ExperiencePolicyStore.get(context)
     private val enhancementCenter by lazy { EnhancementCenter.get(context) }
+    private var enhancementObserver: Job? = null
     private var observedEnhancementSession: String? = null
     private var observedEnhancementTimeline = -1L
     private var reducedAutoEnhancementSession: String? = null
@@ -410,6 +435,12 @@ class AnimeController(private val context: PlatformContext, private val scope: C
     private var discoveryDate: String? = null
     private var discoveryVisible = false
     private var discoveryTagsVisible = false
+    // The catalogue can disappear while an application-owned player remains visible.
+    // During a navigation transition the incoming and outgoing compositions may overlap.
+    private val catalogueOwners = mutableSetOf<Any>()
+    private val catalogueReady = MutableStateFlow(false)
+    private val catalogueVisible get() = catalogueReady.value
+    private var idleAddressRelease: Job? = null
     private val discoveryOptions = mutableMapOf<Pair<AnimeDiscoveryTab, AnimeDiscoveryProvider>, AnimeDiscoveryQuery>()
     private var detailGeneration = 0L
     private var relatedSourceOpening: Pair<Long, Long>? = null
@@ -433,6 +464,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         val generation: Long, val route: DownloadRouteSnapshot)
     private val detailRatingJobs = mutableMapOf<AnimeDiscoveryProvider, Job>()
     private val detailRatingRequests = mutableMapOf<AnimeDiscoveryProvider, DetailRatingRequest>()
+    private val deferredDetailRatings = mutableSetOf<AnimeDiscoveryProvider>()
     private var nativeMetadataJob: Job? = null
     private var detailInformationJob: Job? = null
     private data class DetailInformationRequest(
@@ -897,18 +929,29 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             }
         }
         scope.launch {
+            var serviceRevision = media.index.changes.value
             combine(state.map { it.detail?.takeUnless { detail -> detail.isLocalVideo }
                 ?.let { detail -> detail.subject to detail.metadataSubject } }.distinctUntilChanged(),
-                media.index.changes) { work, _ -> work }.collectLatest { work ->
+                media.index.changes) { work, revision -> work to revision }.collectLatest { (work, revision) ->
                 val detail = state.value.detail
                 val id = detail?.subject?.id
-                if (shareResults.value?.first != id) shareResults.value = null
+                if (shareResults.value?.first != id || serviceRevision != revision) shareResults.value = null
+                serviceRevision = revision
                 if (work != null && detail != null && detail.subject == work.first && detail.metadataSubject == work.second) {
                     val subject = detail.subject.id
+                    // An off-screen metadata result must not launch a new public search
+                    // or a document reader without a host. A new work cancels this wait.
+                    catalogueReady.first { it }
+                    val current = state.value.detail
+                    if (current == null || current.isLocalVideo || current.subject != work.first ||
+                        current.metadataSubject != work.second || media.index.changes.value != revision) return@collectLatest
                     retryShareSearch.filter { it == subject }.map { true }.onStart { emit(false) }
                         .collectLatest { force ->
-                            media.index.watch(detail, refresh = force).collect { result ->
-                                if (state.value.detail?.subject?.id == subject) shareResults.value = subject to result
+                            media.index.watch(current, refresh = force).collect { result ->
+                                val live = state.value.detail
+                                if (live != null && !live.isLocalVideo && live.subject == work.first &&
+                                    live.metadataSubject == work.second && media.index.changes.value == revision)
+                                    shareResults.value = subject to result
                             }
                         }
                 }
@@ -1244,10 +1287,24 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         }
     }
 
+    // Resource limits also serve plain catalogue requests. Engine inventory, model
+    // telemetry and per-session overrides belong to the player, not the browse screen.
+    private fun observePlaybackEnhancement() {
+        if (enhancementObserver?.isActive == true) return
+        enhancementObserver = scope.launch {
+            combine(enhancementCenter.settings.state, enhancementCenter.settings.sessions,
+                experience.usage, enhancementCenter.inventory,
+                mutableState.map { it.resolving }.distinctUntilChanged()) { _, _, _, _, _ -> Unit }.collect {
+                active?.let { if (!sustainedNetworkCurrent(it)) it.interruptHealthObservation() }
+                configureEnhancementPolicy()
+            }
+        }
+    }
+
     init {
         cloud?.let(::observeDrives)
         scope.launch {
-            enhancementCenter.resources.usage.map { it.resources.networkAvailable to it.resources.metered }
+            experience.usage.map { it.resources.networkAvailable to it.resources.metered }
                 .distinctUntilChanged().collect {
                     invalidatePreparation()
                     if (networkOffline()) {
@@ -1265,17 +1322,9 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                 }
         }
         scope.launch {
-            combine(enhancementCenter.settings.state, enhancementCenter.settings.sessions,
-                enhancementCenter.resources.usage, enhancementCenter.inventory,
-                mutableState.map { it.resolving }.distinctUntilChanged()) { _, _, _, _, _ -> Unit }.collect {
-                active?.let { if (!sustainedNetworkCurrent(it)) it.interruptHealthObservation() }
-                configureEnhancementPolicy()
-            }
-        }
-        scope.launch {
-            enhancementCenter.resources.state.collect {
+            experience.state.collect {
                 if (onlineVideoResultBudget > onlineResultBudget()) cancelOnlineVideo(clear = true)
-                playerInstance?.configure(playerOptions(mutableState.value.settings))
+                if (active != null) playerInstance?.configure(playerOptions(mutableState.value.settings))
                 // The shared budget and resource sample are published consecutively.
                 // Read both before retiring an existing startup lease.
                 if (preparationTarget != null) yield()
@@ -1296,8 +1345,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                 var orderedEntries = emptyList<AnimeLibraryEntry>()
                 var resumeEntry: AnimeLibraryEntry? = null
                 library.state.collect { stored ->
-                    if (!enhancementCenter.settings.isConfigured(EnhancementContent.ANIME) &&
-                        stored.settings.videoEnhancement != dev.mangaflow.anime.player.AnimeVideoEnhancementMode.OFF) {
+                    if (stored.settings.videoEnhancement != dev.mangaflow.anime.player.AnimeVideoEnhancementMode.OFF &&
+                        !enhancementCenter.settings.isConfigured(EnhancementContent.ANIME)) {
                         enhancementCenter.savePolicy(EnhancementContent.ANIME, EnhancementPolicy(
                             tier = if (stored.settings.videoEnhancement == dev.mangaflow.anime.player.AnimeVideoEnhancementMode.FAST)
                                 QualityTier.LIGHT else QualityTier.BALANCED,
@@ -1314,7 +1363,6 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                     val preparationChanged = !mutableState.value.settings.sameNextPreparation(stored.settings)
                     val sourceHeightChanged = mutableState.value.settings.preferredSourceHeight != stored.settings.preferredSourceHeight
                     val bindingsChanged = previousBindings != stored.bindings
-                    previousBindings = stored.bindings
                     if (stored.restoreEpoch != restoreEpoch) {
                         restoreEpoch = stored.restoreEpoch
                         searchReturn = null
@@ -1336,25 +1384,41 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                         else if (playing) notice("番剧记录已恢复，旧播放已停止。可从观看历史继续。")
                         else if (hadDetail) notice("番剧记录已恢复，请重新选择作品。")
                     }
+                    updateHandoffOffer(stored)
+                    // Do not suspend restore invalidation or handoff protection behind a catalogue scan.
+                    // The collector is serial. Only immutable inputs cross to the worker.
+                    val priorEntries = previousEntries
+                    val priorRows = orderedEntries
+                    val priorResume = resumeEntry
+                    val catalogue = mutableState.value.detail
+                    val entriesChanged = priorEntries !== stored.entries
+                    val refreshResume = entriesChanged || previousDismissedResume !== stored.dismissedResume
+                    val libraryChanged = mutableState.value.libraryReadUnavailable != stored.readUnavailable ||
+                        mutableState.value.libraryRestoreEpoch != stored.restoreEpoch
+                    val refreshProgress = entriesChanged || previousProgress !== stored.progress ||
+                        previousClears !== stored.clearedHistoryAt || libraryChanged
+                    fun project(): AnimeShelfProjection {
+                        val rows = if (entriesChanged) orderAnimeShelf(stored.entries, priorEntries, priorRows) else priorRows
+                        val resume = if (!refreshResume) priorResume else
+                            stored.entries.values.asSequence().filter { entry -> entry.resume?.let { progress ->
+                                !progress.completed && progress.positionMs > 0 &&
+                                    progress.updatedAt > (stored.dismissedResume[entry.subject.id] ?: -1L)
+                            } == true }.maxByOrNull { entry -> entry.resume?.updatedAt ?: 0L }
+                        return AnimeShelfProjection(rows, resume,
+                            if (refreshProgress) projectEpisodeProgress(stored, catalogue) else null)
+                    }
+                    val largeScan = refreshProgress && stored.progress.size >= 256 ||
+                        (refreshProgress || refreshResume) && stored.entries.size >= 128
+                    val projection = if (largeScan) withContext(Dispatchers.Default) { project() } else project()
+                    // StateFlow also conflates a quick A -> B -> equivalent A back to A.
+                    if (library.state.value != stored) return@collect
                     if (sourceHeightChanged) {
                         active?.interruptHealthObservation()
                         cancelEpisodeSourceMeasurements(clearProgress = true)
                     }
-                    updateHandoffOffer(stored)
-                    // Settings-only commits keep the same library maps; the shelf does not need to be rebuilt.
-                    val entriesChanged = previousEntries !== stored.entries
-                    if (entriesChanged) {
-                        orderedEntries = orderAnimeShelf(stored.entries, previousEntries, orderedEntries)
-                    }
-                    if (entriesChanged || previousDismissedResume !== stored.dismissedResume) {
-                        resumeEntry = stored.entries.values.asSequence().filter { entry -> entry.resume?.let { progress ->
-                            !progress.completed && progress.positionMs > 0 &&
-                                progress.updatedAt > (stored.dismissedResume[entry.subject.id] ?: -1L)
-                        } == true }.maxByOrNull { entry -> entry.resume?.updatedAt ?: 0L }
-                    }
-                    val refreshProgress = entriesChanged || previousProgress !== stored.progress ||
-                        previousClears !== stored.clearedHistoryAt || mutableState.value.libraryReadUnavailable != stored.readUnavailable ||
-                        mutableState.value.libraryRestoreEpoch != stored.restoreEpoch
+                    orderedEntries = projection.rows
+                    resumeEntry = projection.resume
+                    previousBindings = stored.bindings
                     previousProgress = stored.progress
                     previousClears = stored.clearedHistoryAt
                     previousEntries = stored.entries
@@ -1364,7 +1428,12 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                         dismissedResume = stored.dismissedResume,
                         libraryRestoreEpoch = stored.restoreEpoch,
                         library = orderedEntries,
-                        episodeProgress = if (refreshProgress) projectEpisodeProgress(stored, it.detail) else it.episodeProgress,
+                        episodeProgress = when {
+                            projection.progress == null -> it.episodeProgress
+                            catalogue === it.detail || stored.directProgress && stored.legacyResumeOffsets.isEmpty() ->
+                                projection.progress
+                            else -> projectEpisodeProgress(stored, it.detail)
+                        },
                         settings = stored.settings,
                         searchHistory = stored.searchHistory,
                         discoveryColumns = stored.discoveryColumns,
@@ -1373,7 +1442,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                             stored.entries[undo.subjectId]?.revision == undo.expectedRevision
                         } == true,
                     ) }
-                    if (playerSettingsChanged) playerInstance?.configure(playerOptions(stored.settings))
+                    if (playerSettingsChanged && active != null) playerInstance?.configure(playerOptions(stored.settings))
                     val screen = mutableState.value
                     if (recoveryScopeChanged && !screen.resolving && screen.playbackTarget == null) active?.let { playing ->
                         if (stored.settings.automaticRecoveryAttempts <= 0) releaseOpeningAddresses()
@@ -1403,7 +1472,17 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                     if (owner != null && subject?.id == owner.first) {
                         mutableState.value.detail?.let { refreshDetailDiscussion(it, detailGeneration) }
                     }
-                    resolveNativeMetadata()
+                    // Player ticks and watch-time writes cannot change an association.
+                    // Catalogue, route and extension changes also have their own observers.
+                    if (subject != null && "native-source" in subject.externalIds) {
+                        val before = priorEntries?.get(subject.id)
+                        val after = stored.entries[subject.id]
+                        if (bindingsChanged || libraryChanged || priorEntries == null ||
+                            before?.nativeMetadata != after?.nativeMetadata ||
+                            before?.metadataAutoMatchDisabled != after?.metadataAutoMatchDisabled ||
+                            nativeMetadataAutoRequest?.let { it.cacheGeneration != metadata.cacheGeneration } == true)
+                            resolveNativeMetadata()
+                    }
                 }
             } catch (cancel: CancellationException) { throw cancel }
             catch (failure: Exception) { notice(failure.message ?: "追番记录未能读取。") }
@@ -1465,8 +1544,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                 reconcileSearch()
                 invalidatePreparation()
                 prepareDetailOpeningAddresses()
-                if (discoveryVisible && foreground) ensureDiscovery()
-                else if (discoveryTagsVisible && foreground) updateTagDiscoveryVisibility()
+                if (discoveryVisible && applicationForeground) ensureDiscovery()
+                else if (discoveryTagsVisible && applicationForeground) updateTagDiscoveryVisibility()
                 mutableState.value.detail?.subject?.id?.let { owner ->
                     val providers = detailRatingRequests.keys.toSet() + mutableState.value.detailScoreChecks.keys +
                         AnimeDiscoveryProvider.ANILIST
@@ -1555,13 +1634,10 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         if (!loadHome) return
         val visibleKeys = visibleDiscoveryKeys()
         discoveryLoads.visible(visibleKeys)
-        val tab = mutableState.value.discoveryTab
-        if (tab != AnimeDiscoveryTab.SOURCES) discoveryLoads.ensure(animeDiscoveryFeedKey(tab))
-        if (discoveryTagsVisible && tab != AnimeDiscoveryTab.GENRES)
-            selectedTagFeedKey()?.takeIf { it in visibleKeys }?.let(discoveryLoads::ensure)
+        visibleKeys.forEach(discoveryLoads::ensure)
     }
 
-    private fun visibleDiscoveryKeys(): Set<String> = if (!foreground) emptySet() else buildSet {
+    private fun visibleDiscoveryKeys(): Set<String> = if (!applicationForeground) emptySet() else buildSet {
         val current = mutableState.value.discoveryTab
         if (discoveryVisible && current != AnimeDiscoveryTab.SOURCES) add(animeDiscoveryFeedKey(current))
         if (discoveryTagsVisible) selectedTagFeedKey()?.let(::add)
@@ -1574,7 +1650,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
     internal fun setDiscoveryVisible(visible: Boolean, showTags: Boolean = false) {
         discoveryVisible = visible
         discoveryTagsVisible = showTags
-        if (visible && foreground) ensureDiscovery() else updateTagDiscoveryVisibility()
+        if (visible && applicationForeground) ensureDiscovery() else updateTagDiscoveryVisibility()
     }
 
     private fun updateTagDiscoveryVisibility() {
@@ -1584,7 +1660,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
     }
 
     internal fun refreshDiscoveryTags() {
-        if (discoveryTagsVisible && foreground) selectedTagFeedKey()?.let(discoveryLoads::refresh)
+        if (discoveryTagsVisible && applicationForeground) selectedTagFeedKey()?.let(discoveryLoads::refresh)
     }
 
     fun selectDiscoveryTab(tab: AnimeDiscoveryTab) {
@@ -2296,7 +2372,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
 
     private fun prepareSavedResume(detail: AnimeDetail): Boolean {
         val state = mutableState.value
-        if (!foreground || networkOffline() || active != null || state.resolving || state.playbackTarget != null) return false
+        if (!catalogueVisible || networkOffline() || active != null || state.resolving || state.playbackTarget != null) return false
         val saved = library.state.value.entries[detail.subject.id]?.resume ?: return false
         val input = savedResumeInput(detail.subject.id, saved.episodeId)?.takeIf { it.checkpoint == saved } ?: return false
         if (explicitPlaybackSource(detail.subject.id)?.let { it != saved.sourceId } == true) return false
@@ -2440,8 +2516,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
     }
 
     private fun projectEpisodeProgress(stored: AnimeLibraryState, detail: AnimeDetail?): Map<String, AnimeWatchProgress> {
-        val direct = stored.progress.values.all { row -> row.subjectId.isNotBlank() &&
-            row.subjectId in stored.entries && row.updatedAt > (stored.clearedHistoryAt[row.subjectId] ?: -1L) }
+        val direct = stored.directProgress
         if (direct && stored.legacyResumeOffsets.isEmpty()) return stored.progress
         return buildMap {
             if (direct) putAll(stored.progress) else stored.progress.forEach { (id, row) ->
@@ -2464,7 +2539,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
     /** An old ownerless checkpoint also needs its ownership proof refreshed with the catalogue. */
     private fun refreshCatalogueLegacyOffsets(state: AnimeScreenState, next: AnimeDetail?): Map<String, AnimeWatchProgress> {
         val stored = library.state.value
-        if (stored.unassignedEpisodes.isNotEmpty()) return projectEpisodeProgress(stored, next)
+        if (!stored.directProgress && stored.unassignedEpisodes.isNotEmpty()) return projectEpisodeProgress(stored, next)
         if (stored.legacyResumeOffsets.isEmpty()) return state.episodeProgress
         return state.episodeProgress.filterKeys { it !in stored.legacyResumeOffsets } + catalogueLegacyOffsets(stored, next)
     }
@@ -3054,13 +3129,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                 else -> return null
             }
         }
-        val main = catalog?.episodes.orEmpty().filter { it.group == binding?.selectedGroup && it.kind == AnimeEpisodeKind.MAIN }
-        val verifiedEpisodeCount = main.size.takeIf { count ->
-            catalog != null && catalog.notice == null && count > 1 &&
-                main.mapNotNull { it.number }.sorted() == (1..count).map(Int::toDouble)
-        }
         return work.copy(coverUrl = "", description = "",
-            episodeCount = verifiedEpisodeCount,
+            episodeCount = catalog?.verifiedMainEpisodeCount(binding?.selectedGroup),
             tags = emptyList(), airWeekday = null, rating = null, rank = null, ratingCount = null)
     }
 
@@ -3094,7 +3164,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                 mutableState.update { it.copy(nativeMetadataError = "来源缺少可核对的作品名称，请重试或手动选择。") }
             return
         }
-        if (snapshot.nativeMetadataSearch != null) return
+        if (snapshot.nativeMetadataSearch != null || !forceRefresh && !catalogueVisible) return
         val sourceId = primary.externalIds.getValue("native-source")
         val route = try { DownloadRoutingStore.activeSourceSnapshot(
             dev.mangaflow.anime.sources.BANGUMI_PROVIDER, DownloadCategory.ANIME) }
@@ -3203,7 +3273,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
     /** Idempotent for tab switches, window reactivation and playback overlays.
      * Never turn a restored snapshot, offline file or an unlinked work into a new association. */
     internal fun ensureDetailInformation(subjectId: String) {
-        if (mutableState.value.detail?.isLocalVideo == true || !canReadDetailRelated(subjectId)) return
+        if (!catalogueVisible || mutableState.value.detail?.isLocalVideo == true || !canReadDetailRelated(subjectId)) return
         val snapshot = mutableState.value
         if (snapshot.nativeMetadataSearch != null) return
         val subject = snapshot.detail?.subject ?: return
@@ -3407,6 +3477,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             mutableState.update { it.copy(related = AnimeRelatedState()) }
             return
         }
+        if (!catalogueVisible && !forceRefresh) return
         val previous = mutableState.value.related.takeIf { it.referenceId == reference.id }
             ?: AnimeRelatedState(referenceId = reference.id)
         val route = try { routing.sourceSnapshot(BANGUMI_PROVIDER, DownloadCategory.ANIME) }
@@ -3605,6 +3676,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
     }
 
     private fun cancelDetailScores(keep: AnimeDiscoveryProvider? = null) {
+        deferredDetailRatings.removeAll { it != keep }
         detailRatingJobs.keys.filter { it != keep }.forEach { detailRatingJobs.remove(it)?.cancel() }
         detailRatingRequests.keys.filter { it != keep }.forEach(detailRatingRequests::remove)
     }
@@ -3628,6 +3700,11 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         if (!currentDetail(generation, ownerId) ||
             (if (provider == AnimeDiscoveryProvider.DOUBAN) subject.canonicalDoubanId() == null
                 else subject.canonicalBangumiId() == null)) return
+        if (!forceRefresh && observed == null && !catalogueVisible) {
+            deferredDetailRatings.add(provider)
+            return
+        }
+        deferredDetailRatings.remove(provider)
         val routingId = when (provider) {
             AnimeDiscoveryProvider.BANGUMI -> dev.mangaflow.anime.sources.BANGUMI_PROVIDER
             AnimeDiscoveryProvider.ANILIST -> dev.mangaflow.anime.sources.ANILIST_PROVIDER
@@ -3756,7 +3833,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
 
     /** Persisted bindings keep their original IDs; only this online view drops retired matches. */
     private fun onlineBindings(stored: AnimeLibraryState, subjectId: String): List<AnimeSourceBinding> =
-        stored.bindings.filter { it.subjectId == subjectId && !isRetiredAnimeSource(it.catalog.sourceId) }
+        stored.bindingsBySubject[subjectId].orEmpty().filterNot { isRetiredAnimeSource(it.catalog.sourceId) }
 
     fun refreshSource(sourceId: String) {
         val screen = mutableState.value
@@ -5563,9 +5640,9 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         route: DownloadRouteSnapshot? = playbackHistoryRoute(option.sourceId)) =
         route?.let { PlaybackHistoryKey(subjectId, episodeId, optionKey(option), it) }
 
-    private fun networkOffline() = enhancementCenter.resources.usage.value.resources.networkAvailable == false
+    private fun networkOffline() = experience.usage.value.resources.networkAvailable == false
 
-    private fun playbackNetworkClass(): String = when (enhancementCenter.resources.usage.value.resources.metered) {
+    private fun playbackNetworkClass(): String = when (experience.usage.value.resources.metered) {
         true -> "metered"
         false -> "unmetered"
         null -> "unknown"
@@ -7164,6 +7241,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                 playing.standbyAddressScheduled || snapshot.settings.automaticRecoveryAttempts <= 0) return
             detail.episodes.singleOrNull { it.id == playing.episode.id && it.subjectId == detail.subject.id } ?: return
         } else {
+            if (!catalogueVisible) return
             if (detail.episodes.isNotEmpty() && prepareSavedResume(detail)) { releaseOpeningAddresses(); return }
             continuationEpisode(detail.subject.id) ?: run { releaseOpeningAddresses(); return }
         }
@@ -7253,7 +7331,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
     /** Inspect only the already warmed line. The foreground player can take its address immediately. */
     private fun checkDetailOpeningMedia(addresses: OpeningAddresses, key: PlaybackHistoryKey, line: AnimeEpisodeOption,
         address: OpeningAddress, selected: AnimePlaybackAsset, quality: String?, current: () -> Boolean) {
-        val policy = enhancementCenter.resources
+        val policy = experience
         fun eligible(): Boolean {
             val snapshot = mutableState.value
             val budget = policy.state.value
@@ -7324,7 +7402,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         val key = PlaybackHistoryKey(target.subjectId, target.episodeId, optionKey(line), target.route)
         val result = addresses.owner.async(start = CoroutineStart.LAZY) {
             addresses.permits.withPermit {
-                enhancementCenter.resources.withResolveAdmission(promoted = { false }) {
+                experience.withResolveAdmission(promoted = { false }) {
                     if (nextOpeningAddresses !== addresses || preparationTarget !== target ||
                         !nextAddressNetworkAllowed(target.spare) || !preparationStillCurrent(target))
                         throw CancellationException("下一集取址条件已变化")
@@ -7694,6 +7772,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                 }
                 notify
             }))
+        if (owner != null && owner === active) observePlaybackEnhancement()
         if (owner != null && owner.localMedia == null && choice.asset.driveFile == null &&
             choice.detail.ownsResumeEpisode(choice.detail.subject.id, choice.episode.id)) {
             startSourceAggregation(choice.detail, episodeId = choice.episode.id)
@@ -7939,6 +8018,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         playbackDiscoveryJob?.cancel()
         playbackDiscoveryJob = null
         active = null
+        enhancementObserver?.cancel()
+        enhancementObserver = null
         playingLocalQueue = null
         mutableHandoffOffer.value = null
         mutableResumeOffer.value = null
@@ -7960,12 +8041,54 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         if (updateForeground) updatePlaybackForeground()
     }
 
+    internal fun observeCatalogue(owner: Any, visible: Boolean) {
+        if (visible) catalogueOwners.add(owner) else catalogueOwners.remove(owner)
+        updateCatalogueVisibility()
+    }
+
+    private fun updateCatalogueVisibility() {
+        val visible = applicationForeground && catalogueOwners.isNotEmpty()
+        if (visible == catalogueVisible) return
+        catalogueReady.value = visible
+        idleAddressRelease?.cancel()
+        idleAddressRelease = null
+        if (!catalogueVisible) {
+            // A brief drawer/back gesture can obscure a detail, but must not repeatedly
+            // release and re-resolve the same opening. Playback owns its standby address.
+            if (active == null && (openingAddresses != null || savedResumeOpening != null)) {
+                idleAddressRelease = scope.launch {
+                    delay(600L)
+                    if (!catalogueVisible && active == null && !mutableState.value.resolving &&
+                        pending == null && resumeRequest == null) {
+                        releaseOpeningAddresses()
+                        releaseSavedResume()
+                    }
+                }
+            }
+            return
+        }
+        val subject = mutableState.value.detail?.subject ?: return
+        if (active == null) prepareDetailOpeningAddresses()
+        ensureDetailInformation(subject.id)
+        val deferred = deferredDetailRatings.toList()
+        deferredDetailRatings.clear()
+        deferred.forEach { provider ->
+            currentRatingSubject(provider)?.let { reference ->
+                startDetailRating(provider, reference, subject.id, detailGeneration)
+            }
+        }
+    }
+
     fun setForeground(value: Boolean) {
         applicationForeground = value
         observeCatalogueSearch(observedReference)
         // A detached player may stay in front while the catalogue window is hidden.
         sourceBrowse.setVisible(directoryVisible && value)
         updatePlaybackForeground()
+        updateCatalogueVisibility()
+        if (value && discoveryVisible) ensureDiscovery()
+        else if (value && discoveryTagsVisible) updateTagDiscoveryVisibility()
+        else if (!value) discoveryLoads.visible(emptySet())
     }
 
     private fun updatePlaybackForeground() {
@@ -7999,13 +8122,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             if (!mutableState.value.resolving) releaseSavedResume()
             if (active == null && !mutableState.value.resolving) releaseOpeningAddresses()
         }
-        if (value) {
-            prepareDetailOpeningAddresses()
-            mutableState.value.detail?.subject?.id?.let(::ensureDetailInformation)
-        }
-        if (value && discoveryVisible) ensureDiscovery()
-        else if (value && discoveryTagsVisible) updateTagDiscoveryVisibility()
-        else if (!value) discoveryLoads.visible(emptySet())
+        if (value && active != null) prepareDetailOpeningAddresses()
     }
 
     fun flushPlayback() {
@@ -8242,7 +8359,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             active?.let { snapshot != null && snapshot.sessionGeneration < it.playerGeneration } == true
 
     private fun sustainedNetworkCurrent(owner: ActivePlayback) = owner.healthNetwork == playbackNetworkClass() &&
-        enhancementCenter.resources.usage.value.resources.networkAvailable != false
+        experience.usage.value.resources.networkAvailable != false
 
     private fun observeNativeStartup(owner: ActivePlayback, snapshot: AnimePlayerState, steady: SteadyPlayback?, now: Long) {
         if (!owner.timeNativeStartup || owner.sourceReceiptSaved) return
@@ -8310,7 +8427,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         if (snapshot.phase == AnimePlayerPhase.ERROR) {
             if (snapshot.sourceRecoveryAllowed && foreground &&
                 snapshot.playWhenReady && !snapshot.playbackSuppressed &&
-                ExperiencePolicyStore.get(context).usage.value.resources.networkAvailable != false &&
+                experience.usage.value.resources.networkAvailable != false &&
                 startupHealthEvidence?.owner !== owner) {
                 if (start == null && !owner.playbackStarted) owner.healthKeys.forEach(lineHealth::recordStartupFailure)
                 else if (start != null && now - start in 0L until ANIME_EARLY_PLAYBACK_MS &&
@@ -8918,7 +9035,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         val option = target.option
         val settings = target.settings
         val budget = target.budget
-        val policy = ExperiencePolicyStore.get(context)
+        val policy = experience
         cacheNextJob = scope.launch(start = CoroutineStart.LAZY) nextMedia@{
             val job = currentCoroutineContext()[Job]
             fun mayPrepare() = cacheNextJob === job && foreground && !playbackBusy() &&
@@ -9029,7 +9146,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
     }
 
     private fun nextAddressNetworkAllowed(spare: Boolean): Boolean {
-        val policy = enhancementCenter.resources
+        val policy = experience
         val resources = policy.usage.value.resources
         return resources.networkAvailable != false && (policy.overrides.value.allowMeteredPrefetch ||
             resources.metered == false || !spare && resources.metered == null)
@@ -9087,7 +9204,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         }
         val ready = prepared
         val owner = active
-        val policy = enhancementCenter.resources
+        val policy = experience
         val resources = policy.usage.value.resources
         val overrides = policy.overrides.value
         // Offline publishes a zero network budget. No new work or handoff may use that
@@ -9339,7 +9456,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             owner.asset.route == playbackHistoryRoute(owner.option.sourceId) &&
             owner.asset.sourceRevision == discoverySourceRevision(owner.option.sourceId) &&
             owner.healthNetwork == playbackNetworkClass() &&
-            ExperiencePolicyStore.get(context).usage.value.resources.networkAvailable != false &&
+            experience.usage.value.resources.networkAvailable != false &&
             state.timelineGeneration == stalled.timeline && state.playWhenReady && !state.inPictureInPicture &&
             !state.playbackSuppressed && state.firstFrameRendered != true && state.hasVideoTracks != false &&
             state.sourceRecoveryAllowed && (state.phase == AnimePlayerPhase.OPENING || state.phase == AnimePlayerPhase.ERROR) &&
@@ -9529,8 +9646,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
     }
 
     fun preparationBudget(settings: AnimePlaybackSettings = mutableState.value.settings): AnimePreparationBudget =
-        resolveAnimePreparationBudget(settings, enhancementCenter.resources.state.value,
-            enhancementCenter.resources.usage.value.resources)
+        resolveAnimePreparationBudget(settings, experience.state.value,
+            experience.usage.value.resources)
 
     private fun configureEnhancementPolicy() {
         val engine = playerInstance ?: return
@@ -9598,7 +9715,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             motionIntentPolicy = policy
         }
         val p95 = key?.let { enhancementCenter.telemetry.state.value.sessions[it]?.gpuP95Millis }
-        val resources = enhancementCenter.resources.usage.value.resources
+        val resources = experience.usage.value.resources
         val selected = selectRealtimeEnhancement(policy, resources, snapshot?.pictureRate(policy), p95,
             preferredRealtimeModel(policy, snapshot), retainLightMode = key != null && reducedAutoEnhancementSession == key)
         if (selected.protection == AnimeEnhancementProtectionCause.GPU_BUDGET) reducedAutoEnhancementSession = key
@@ -9732,7 +9849,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
     }
 
     private fun onlineResultBudget(): Long {
-        val shared = enhancementCenter.resources.state.value.diskCacheBytes.coerceAtLeast(0L)
+        val shared = experience.state.value.diskCacheBytes.coerceAtLeast(0L)
         return if (platformKind == PlatformKind.DESKTOP) shared else minOf(ONLINE_ANIME_RESULT_BYTES, shared)
     }
 
@@ -9743,7 +9860,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         val windowTarget = preparationBudget().onlineWindowMs
         val resultBudget = onlineResultBudget()
         val timeline = snapshot.sessionGeneration to snapshot.timelineGeneration
-        val budgets = enhancementCenter.resources
+        val budgets = experience
         val resources = budgets.usage.value.resources
         val canUseWindow = foreground && resources.memoryPressure != true && (resources.thermalPressure ?: 0) < 2 &&
             snapshot.phase != AnimePlayerPhase.ERROR && !snapshot.ended && owner.localMedia == null

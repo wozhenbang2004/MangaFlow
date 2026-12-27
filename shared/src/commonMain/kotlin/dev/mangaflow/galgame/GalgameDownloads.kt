@@ -267,6 +267,7 @@ internal class GalDownloadCenter(context: PlatformContext) {
         val receipt = JSONArray(prefs.getString("files", "[]") ?: "[]")
         val valid = mutableMapOf<String, GalDownloadState>()
         for (index in 0 until receipt.length()) {
+            ensureActive()
             val row = receipt.getJSONObject(index)
             val key = galWebReceiptKey(row.getString("key"))
             val digest = row.optString("packageSha256").takeIf { row.has("packageSha256") }
@@ -288,6 +289,7 @@ internal class GalDownloadCenter(context: PlatformContext) {
                 label = row.optString("label").take(180).takeIf(String::isNotBlank), work = work,
                 platform = GalDownloadPlatform.entries.firstOrNull { it.name == row.optString("platform") })
         }
+        ensureActive()
         readGalDownloadRequests(prefs.getString("requests"), valid)
         valid
     }

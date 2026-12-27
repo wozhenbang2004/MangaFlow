@@ -32,6 +32,8 @@ import dev.mangaflow.ui.mediaCoverUsable
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.MangaMotion
 
+internal val LocalAnimeWindowStarted = compositionLocalOf { true }
+
 /** A poster may come from another catalogue. Its network routing belongs to the
  * URL, never to an invented playback binding or a rewritten work identity. */
 internal data class AnimeCover(val url: String, val sourceId: String?)
@@ -149,7 +151,7 @@ internal fun AnimeCoverImage(
     val session = remember(choices.firstOrNull()) { AnimeCoverSession() }
     // Keep rejected choices and manual retry state when leaving the viewport, but release
     // the image painter and any in-flight request. Never start a new request while hidden.
-    if (!loadArtwork) {
+    if (!loadArtwork || !LocalAnimeWindowStarted.current) {
         MediaCoverLoading(modifier)
         return
     }

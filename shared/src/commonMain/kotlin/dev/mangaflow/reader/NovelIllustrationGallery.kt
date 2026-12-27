@@ -160,17 +160,30 @@ internal fun NovelIllustrationGallery(
             HorizontalPager(pager, Modifier.fillMaxSize(), key = { blocks[it] },
                 userScrollEnabled = active && !zoomed && blocks.size > 1) { page ->
                 val image = document.blocks[blocks[page]] as NovelBlock.Image
+                // Preserve pager position and the zoom transform across a stop, but
+                // attach a preview and its detail decoder only to intersecting pages.
+                val visible by remember(pager, page) {
+                    derivedStateOf(structuralEqualityPolicy()) {
+                        val layout = pager.layoutInfo
+                        layout.visiblePagesInfo.any {
+                            it.index == page && it.offset < layout.viewportEndOffset &&
+                                it.offset + layout.pageSize > layout.viewportStartOffset
+                        }
+                    }
+                }
+                val attached = active && visible
                 var attempt by remember { mutableIntStateOf(0) }
                 val detailAttempt = detailRetries[page] ?: 0
                 key(attempt, detailAttempt) {
+                    val pageCamera = rememberReaderImageState()
                     val failed = remember(preview) { mutableStateOf(false) }
                     val request = rememberNovelIllustrationRequest(image, sourceId, preview,
-                        if (detailAttempt == 0) attempt else 0, failed)
+                        if (detailAttempt == 0) attempt else 0, failed, attached = attached && !failed.value)
                     // A failed image cannot receive the tap that normally brings the controls back.
-                    if (current == page && (failed.value || request == null)) LaunchedEffect(Unit) { chrome = true }
+                    if (attached && current == page && (failed.value || request == null)) LaunchedEffect(Unit) { chrome = true }
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         when {
-                            request == null -> Text("插图地址不可用", color = Color.White)
+                            !attached -> Unit
                             failed.value -> MotionTextButton(onClick = {
                                 if (currentActive && !pager.isScrollInProgress && pager.settledPage == page) {
                                     detailRetries.remove(page)
@@ -179,11 +192,14 @@ internal fun NovelIllustrationGallery(
                             }, enabled = ready && page == current) {
                                 Text("插图读取失败 · 重试", color = Color.White)
                             }
+                            request == null -> Text("插图地址不可用", color = Color.White)
                             else -> {
-                                val pageCamera = rememberReaderImageState()
                                 DisposableEffect(pageCamera) {
                                     cameras[page] = pageCamera
-                                    onDispose { if (cameras[page] === pageCamera) cameras.remove(page) }
+                                    onDispose {
+                                        pageCamera.isImageDisplayed = false
+                                        if (cameras[page] === pageCamera) cameras.remove(page)
+                                    }
                                 }
                                 ReaderZoomableImage(request, "第 ${page + 1} 张插图", Modifier.fillMaxSize(),
                                     state = pageCamera, gesturesEnabled = active, onClick = {

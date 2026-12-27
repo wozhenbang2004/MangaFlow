@@ -84,6 +84,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
@@ -270,14 +271,23 @@ internal fun FeaturedCarousel(manga: List<Manga>, repository: MangaRepository, v
             derivedStateOf { (state.currentPage + state.currentPageOffsetFraction)
                 .coerceIn(0f, manga.lastIndex.toFloat()) }
         }
-        val coverUrls = remember(manga) { manga.map { it.coverUrl } }
-        val extracted = remember(coverUrls) { mutableStateMapOf<String, Color>() }
-        val readyCovers = remember(coverUrls) { mutableStateMapOf<String, Boolean>() }
-        val currentCoverReady = manga.getOrNull(state.currentPage)?.coverUrl?.let { readyCovers[it] } == true
+        val covers = manga.map { entry -> key(entry.id) { mangaCoverIdentity(entry, repository) } }
+        val extracted = remember(repository) { mutableStateMapOf<String, Color>() }
+        val readyCovers = remember(repository) { mutableStateMapOf<String, Boolean>() }
+        val keys = remember(covers) { covers.mapTo(mutableSetOf()) { it.cacheKey } }
+        val currentKeys by rememberUpdatedState(keys)
+        // Inserting a new recommendation must not invalidate the settled cover. Its
+        // retained painter will not replay onSuccess solely because a neighbour changed.
+        LaunchedEffect(keys, repository) {
+            readyCovers.keys.toList().forEach { if (it !in keys) readyCovers.remove(it) }
+            extracted.keys.toList().forEach { if (it !in keys) extracted.remove(it) }
+        }
+        val currentCoverReady = covers.getOrNull(state.currentPage)?.cacheKey?.let { readyCovers[it] } == true
         val fallback = MaterialTheme.colorScheme.surfaceVariant
-        val colors = manga.map { entry ->
-            key(entry.id, entry.coverUrl) {
-                animateColorAsState(extracted[entry.coverUrl] ?: FeaturedCoverColors.get(entry.coverUrl) ?: fallback,
+        val colors = manga.mapIndexed { index, entry ->
+            val cacheKey = covers[index].cacheKey
+            key(entry.id, cacheKey) {
+                animateColorAsState(extracted[cacheKey] ?: FeaturedCoverColors.get(entry.coverUrl) ?: fallback,
                     if (motion) tween(420, easing = MangaMotion.EnterEasing) else snap(), label = "featured-cover-color")
             }
         }
@@ -308,10 +318,12 @@ internal fun FeaturedCarousel(manga: List<Manga>, repository: MangaRepository, v
                 val item = pages.itemAt(index, manga) ?: return@HorizontalPager
                 val emphasis = { (1f - abs(index - position.value)).coerceIn(0f, 1f) }
                 val settled = state.settledPage == index
+                val identity = covers[index]
+                val cacheKey = identity.cacheKey
                 FeaturedManga(item, repository, captionHeight, titleLines, inlineInformation, imageWidthPx, imageHeightPx,
-                    color = colors[index], atmosphere = atmosphere,
-                    onColor = { extracted[item.coverUrl] = it },
-                    onReady = { readyCovers[item.coverUrl] = true },
+                    identity = identity, color = colors[index], atmosphere = atmosphere,
+                    onColor = { if (cacheKey in currentKeys) extracted[cacheKey] = it },
+                    onReady = { if (cacheKey in currentKeys) readyCovers[cacheKey] = true },
                     modifier = Modifier.fillMaxWidth().height(itemHeight).graphicsLayer {
                         val scale = if (motion) .92f + .08f * emphasis() else 1f
                         scaleX = scale; scaleY = scale
@@ -522,7 +534,7 @@ private fun DesktopFeaturedRecommendations(
                         val key = mangaCoverIdentity(entry, repository).cacheKey
                         DesktopBrowseActions(desktopActions?.invoke(entry).orEmpty(), enabled) {
                             DesktopFeaturedSpread(entry, repository, enabled, showSource, short, decode,
-                                onReady = { markReady(key) }, onOpen = onOpen, onRatings = onRatings)
+                                visible = visible && entry.id == lead.id, onReady = { markReady(key) }, onOpen = onOpen, onRatings = onRatings)
                         }
                     }
                 }
@@ -561,7 +573,7 @@ private fun DesktopFeaturedRecommendations(
 @Composable
 private fun DesktopFeaturedSpread(
     manga: Manga, repository: MangaRepository, enabled: Boolean, showSource: Boolean, short: Boolean,
-    decode: Int, onReady: () -> Unit, onOpen: (Manga) -> Unit, onRatings: ((Manga) -> Unit)?,
+    decode: Int, visible: Boolean, onReady: () -> Unit, onOpen: (Manga) -> Unit, onRatings: ((Manga) -> Unit)?,
 ) {
     val colors = MaterialTheme.colorScheme
     val density = LocalDensity.current
@@ -576,7 +588,8 @@ private fun DesktopFeaturedSpread(
     val pigment by animateColorAsState(swatch ?: colors.primary,
         if (motion) tween(MangaMotion.Enter, easing = MangaMotion.EnterEasing) else snap(), label = "featured-paper")
     val field = lerp(paper, pigment, if (paper.luminance() > .5f) .19f else .24f)
-    val artwork = rememberFeaturedArtwork(manga, repository, decode, decode, onColor = { swatch = it }, onReady = onReady)
+    val artwork = rememberFeaturedArtwork(manga, repository, decode, decode, onColor = { swatch = it },
+        onReady = onReady, requestEnabled = visible)
     val blur = remember { HazeBlurStyle { blurRadius(32.dp); backgroundColor(Color.Transparent) } }
     val placement = "discovery-featured"
     BoxWithConstraints(Modifier.fillMaxSize().clip(RoundedCornerShape(16.dp))
@@ -660,9 +673,12 @@ private fun DesktopFeaturedSpread(
                     Icon(Icons.AutoMirrored.Outlined.ArrowForward, null, Modifier.size(16.dp), tint = colors.primary)
                     if (!showSource && !compact) {
                         Spacer(Modifier.width(10.dp))
-                        MangaMetricBadges(manga, Modifier.weight(1f), foreground = colors.onSurfaceVariant,
-                            compact = true, maxScores = 1, plain = true,
-                            onExpand = onRatings?.takeIf { enabled }?.let { { it(manga) } })
+                        CompositionLocalProvider(LocalMangaMetricsVisible provides
+                            (visible && LocalMangaMetricsVisible.current)) {
+                            MangaMetricBadges(manga, Modifier.weight(1f), foreground = colors.onSurfaceVariant,
+                                compact = true, maxScores = 1, plain = true,
+                                onExpand = onRatings?.takeIf { enabled }?.let { { it(manga) } })
+                        }
                     }
                 }
             }
@@ -810,7 +826,8 @@ internal fun rememberFeaturedArtwork(
     var immediateArrival by remember(manga.id, identity) { mutableStateOf(false) }
     val latestOnColor by rememberUpdatedState(onColor)
     val latestOnReady by rememberUpdatedState(onReady)
-    LaunchedEffect(paletteKey, decoded) {
+    LaunchedEffect(paletteKey, decoded, requestEnabled) {
+        if (!requestEnabled) return@LaunchedEffect
         decoded?.let { bitmap ->
             FeaturedCoverColors.get(paletteKey)?.let { latestOnColor(it); return@LaunchedEffect }
             withContext(Dispatchers.Default) { FeaturedCoverColors.extract(paletteKey, bitmap) }
@@ -829,7 +846,7 @@ internal fun rememberFeaturedArtwork(
     }
     // Dropping a hidden painter must never turn a manual retry into repeated
     // uncached requests on every reveal. Keep the last good image or the retry action.
-    if (!animateDecode && (!requestEnabled || failed)) {
+    if (!requestEnabled || failed) {
         val retained = deliveredPainter ?: cached
         return FeaturedArtwork(retained ?: emptyArtwork, ready = decoded != null, hasPreview = retained != null,
             immediateArrival = true, failed = failed, retry = if (!requestEnabled || !failed) null else ({
@@ -843,7 +860,7 @@ internal fun rememberFeaturedArtwork(
             .size(imageWidthPx, imageHeightPx)
             .memoryCacheKey("featured-cover:" + identity.cacheKey)
             .apply {
-                if (attempted == 0 || decoded != null && !animateDecode)
+                if (attempted == 0 || decoded != null)
                     placeholderMemoryCacheKey("manga-cover:" + identity.cacheKey)
                 else {
                     memoryCachePolicy(CachePolicy.WRITE_ONLY)
@@ -870,13 +887,6 @@ internal fun rememberFeaturedArtwork(
                 latestOnReady()
             }
         }, onError = { failed = true })
-    }
-    if (failed) {
-        val retained = deliveredPainter ?: cached
-        return FeaturedArtwork(retained ?: emptyArtwork, ready = decoded != null, hasPreview = retained != null,
-            immediateArrival = true, failed = true, retry = {
-                if (failed && revision == attempted) revision++
-            })
     }
     if (animateDecode) return FeaturedArtwork(painter, decoded != null)
     val imageState by painter.state.collectAsState()
@@ -1373,6 +1383,7 @@ private fun FeaturedManga(
     inlineInformation: Boolean,
     imageWidthPx: Int,
     imageHeightPx: Int,
+    identity: MangaCoverIdentity,
     color: State<Color>,
     atmosphere: State<Color>,
     onColor: (Color) -> Unit,
@@ -1394,7 +1405,8 @@ private fun FeaturedManga(
     val transition = LocalMangaCoverTransition.current
     val accessibility = LocalGlassAccessibilitySettings.current
     val solidCaption = accessibility.reduceTransparency || accessibility.increaseContrast
-    val artwork = rememberFeaturedArtwork(manga, repository, imageWidthPx, imageHeightPx, onColor, onReady)
+    val artwork = rememberFeaturedArtwork(manga, repository, imageWidthPx, imageHeightPx, onColor, onReady,
+        sourceIdentity = identity, requestEnabled = enabled)
     val painter = artwork.painter
     val currentEmphasis by rememberUpdatedState(emphasis)
     val travelingPoster = remember {
@@ -1550,8 +1562,11 @@ private fun FeaturedManga(
                     }
                     if (inlineInformation) Spacer(Modifier.weight(.62f)) else Spacer(Modifier.height(2.dp))
                     if (showSource) MangaBrowseSource(manga, foreground = secondaryInk)
-                    else MangaMetricBadges(manga, Modifier.fillMaxWidth(), foreground = secondaryInk, compact = true, plain = true,
-                        onExpand = if (acceptsTap && settled && onRatings != null) ({ onRatings(manga) }) else null)
+                    else CompositionLocalProvider(LocalMangaMetricsVisible provides
+                        (enabled && settled && LocalMangaMetricsVisible.current)) {
+                        MangaMetricBadges(manga, Modifier.fillMaxWidth(), foreground = secondaryInk, compact = true, plain = true,
+                            onExpand = if (acceptsTap && settled && onRatings != null) ({ onRatings(manga) }) else null)
+                    }
                 }
             }
         }

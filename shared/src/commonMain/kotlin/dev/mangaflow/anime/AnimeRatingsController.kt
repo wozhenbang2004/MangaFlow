@@ -84,6 +84,7 @@ internal class AnimeRatingsController(
     private val mutableValues = MutableStateFlow<Map<String, AnimeRatingSnapshot>>(emptyMap())
     val values: StateFlow<Map<String, AnimeRatingSnapshot>> = mutableValues.asStateFlow()
     private var maintenance: Job? = null
+    private var retainedEntries = 0
 
     /** Pure lookup for composition/open-detail; event collectors may not have run yet. */
     fun currentSnapshot(subject: AnimeSubject): AnimeRatingSnapshot? {
@@ -98,21 +99,29 @@ internal class AnimeRatingsController(
     }
 
     init {
-        scope.launch { library.awaitLoaded(); library.state.collect { reconcile() } }
-        scope.launch { routing.state.collect { reconcile() } }
+        scope.launch {
+            library.awaitLoaded()
+            var epoch: Long? = null
+            library.state.collect { saved ->
+                reconcile(includeIdle = epoch != saved.restoreEpoch)
+                epoch = saved.restoreEpoch
+            }
+        }
+        scope.launch { routing.state.collect { reconcile(includeIdle = true) } }
     }
 
     fun retain(subject: AnimeSubject, seeds: List<AnimeSourceScore> = emptyList()) {
         val entry = entry(subject)
         entry.release?.cancel()
         entry.release = null
+        if (entry.references == 0) retainedEntries++
         entry.references++
         seed(entry, seeds)
         start(entry)
         if (maintenance?.isActive != true) maintenance = scope.launch {
             // Cache eviction has no UI event. Only retained cards observe its generation;
             // this does not schedule background refreshes for off-screen works.
-            while (entries.values.any { it.references > 0 }) {
+            while (retainedEntries > 0) {
                 delay(30_000L)
                 reconcile()
             }
@@ -124,6 +133,11 @@ internal class AnimeRatingsController(
         if (entry.references <= 0) return
         entry.references--
         if (entry.references > 0) return
+        retainedEntries--
+        if (retainedEntries == 0) {
+            maintenance?.cancel()
+            maintenance = null
+        }
         entry.release?.cancel()
         entry.release = scope.launch {
             delay(600L)
@@ -195,11 +209,13 @@ internal class AnimeRatingsController(
         val created = Entry(subject, selection(subject))
         entries[subject.id] = created
         seed(created, emptyList())
-        trim()
+        // The caller acquires its first reference only after this function returns.
+        // A full cache of active jobs must not evict the row being acquired.
+        trim(keep = created)
         return created
     }
 
-    private fun selection(subject: AnimeSubject): Selection {
+    private fun selection(subject: AnimeSubject, batch: MutableMap<AnimeDiscoveryProvider, DownloadRouteSnapshot?>? = null): Selection {
         val saved = library.state.value
         val stored = saved.entries[subject.id]
         val manual = subject.canonicalBangumiId() != null || stored?.nativeMetadata != null
@@ -208,7 +224,8 @@ internal class AnimeRatingsController(
             stored?.nativeMetadata ?: stored?.catalogDetail?.metadataSubject.takeUnless { disabled }
         val confirmed = reference?.takeIf { it.canonicalBangumiId() != null }
         val routes = providers(subject).associateWith { provider ->
-            runCatching { route(provider) }.getOrNull()
+            if (batch != null && provider in batch) batch[provider] else
+                runCatching { route(provider) }.getOrNull().also { batch?.put(provider, it) }
         }
         val epoch = cache.generation
         val previous = entries[subject.id]?.selection
@@ -226,8 +243,8 @@ internal class AnimeRatingsController(
             confirmed, manual, disabled, saved.restoreEpoch, epoch, routes)
     }
 
-    private fun updateSelection(entry: Entry): Boolean {
-        val next = selection(entry.subject)
+    private fun updateSelection(entry: Entry, batch: MutableMap<AnimeDiscoveryProvider, DownloadRouteSnapshot?>? = null): Boolean {
+        val next = selection(entry.subject, batch)
         if (next.key == entry.selection.key) return false
         val before = entry.selection
         entry.job?.cancel()
@@ -252,9 +269,16 @@ internal class AnimeRatingsController(
         return true
     }
 
-    private fun reconcile() {
-        entries.values.toList().forEach { entry ->
-            if (updateSelection(entry) && entry.references > 0) start(entry)
+    private fun reconcile(includeIdle: Boolean = false) {
+        // Checkpoints do not need to resolve three routes for each of up to 160 idle
+        // posters. Both currentSnapshot and entry() revalidate on first reuse. Never
+        // reuse this pass's routes across a suspension, disk write or response check.
+        val pending = entries.values.filter { includeIdle || it.references > 0 ||
+            it.job?.isActive == true || it.writer?.isActive == true }
+        if (pending.isEmpty()) return
+        val routes = mutableMapOf<AnimeDiscoveryProvider, DownloadRouteSnapshot?>()
+        pending.forEach { entry ->
+            if (updateSelection(entry, routes) && entry.references > 0) start(entry)
         }
     }
 
@@ -331,6 +355,7 @@ internal class AnimeRatingsController(
                         entry.snapshot = entry.snapshot.copy(checks = entry.snapshot.checks.mapValues { it.value.copy(loading = false) })
                         publish(entry)
                     }
+                    if (ownJob?.isActive == true) trim()
                 }
             }
         }
@@ -569,9 +594,9 @@ internal class AnimeRatingsController(
             mutableValues.value = mutableValues.value + (entry.subject.id to entry.snapshot)
     }
 
-    private fun trim() {
+    private fun trim(keep: Entry? = null) {
         while (entries.size > 160) {
-            val old = entries.entries.firstOrNull { it.value.references == 0 && it.value.job?.isActive != true &&
+            val old = entries.entries.firstOrNull { it.value !== keep && it.value.references == 0 && it.value.job?.isActive != true &&
                 it.value.writer?.isActive != true } ?: break
             old.value.release?.cancel()
             entries.remove(old.key)

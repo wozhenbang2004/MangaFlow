@@ -26,7 +26,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.unit.dp
-import coil3.compose.AsyncImage
 import dev.mangaflow.anime.sources.AnimeSourceStage
 import dev.mangaflow.anime.sources.animePublicUrl
 import dev.mangaflow.anime.sources.objects
@@ -92,7 +91,7 @@ internal fun GalKungalReviews(game: GalOnlineGame) {
     var more by remember(workId, order, noSpoilers) { mutableStateOf(false) }
     var loading by remember(workId, order, noSpoilers) { mutableStateOf(true) }
     var issue by remember(workId, order, noSpoilers) { mutableStateOf<GalCommunityIssue?>(null) }
-    val foreground = galInForeground()
+    val foreground = LocalGalDetailReads.current
     LaunchedEffect(context, workId, order, noSpoilers, page, attempt, foreground) {
         if (!loading || !foreground) return@LaunchedEffect
         if (galOffline(context)) {
@@ -182,7 +181,7 @@ internal fun galKungalReviewPage(id: String): String = galKungalCommunitySite.ne
 internal fun GalKungalAuthorLine(author: GalKungalAuthor, metadata: String) {
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
         if (author.avatar != null) {
-            AsyncImage(model = author.avatar, contentDescription = null, contentScale = ContentScale.Crop,
+            GalDetailImage(model = author.avatar, description = null, contentScale = ContentScale.Crop,
                 modifier = Modifier.size(28.dp).clip(CircleShape))
         } else Box(Modifier.size(28.dp).background(MaterialTheme.colorScheme.secondaryContainer, CircleShape),
             contentAlignment = Alignment.Center) {

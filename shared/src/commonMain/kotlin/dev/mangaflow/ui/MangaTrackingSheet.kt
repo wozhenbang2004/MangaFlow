@@ -71,13 +71,13 @@ internal class TrackingQueue(state: MangaTrackingState, val provider: MangaTrack
 @Composable
 internal fun MangaTrackingSheet(
     visible: Boolean,
-    state: MangaTrackingState,
     controller: MangaTrackingController,
     onContinueRead: (Manga, Chapter) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val loginVisible by rememberUpdatedState(visible)
     if (!visible) return
+    val state = controller.state.collectAsStateWithLifecycle().value
     val desktop = platformKind == PlatformKind.DESKTOP
     val colors = MaterialTheme.colorScheme
     val uri = LocalUriHandler.current

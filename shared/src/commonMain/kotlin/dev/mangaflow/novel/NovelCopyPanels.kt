@@ -36,6 +36,7 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -247,7 +248,8 @@ internal fun NovelCopyDiscussionSheet(book: NovelBook, account: CopyAccountRepos
 
 @Composable
 internal fun NovelCopyCloudSheet(
-    account: CopyAccountRepository, expectedVersion: Long?, onOpen: (NovelBook) -> Unit, onDismiss: () -> Unit,
+    account: CopyAccountRepository, expectedVersion: Long?, active: Boolean,
+    onOpen: (NovelBook) -> Unit, onDismiss: () -> Unit,
 ) {
     val profile by account.profile.collectAsStateWithLifecycle()
     val access by account.access.collectAsStateWithLifecycle()
@@ -261,7 +263,8 @@ internal fun NovelCopyCloudSheet(
     val history = remember(lifetime) { PanelPages<CopyNovelCloudEntry> { it.book.key } }
     var tab by remember(lifetime) { mutableStateOf(CloudTab.SHELF) }
     var opening by remember(lifetime) { mutableStateOf<NovelBook?>(null) }
-    val pages = if (tab == CloudTab.SHELF) shelf else history
+    val shown = tab
+    val pages = if (shown == CloudTab.SHELF) shelf else history
     var shelfQuery by remember(lifetime) { mutableStateOf("") }
     var historyQuery by remember(lifetime) { mutableStateOf("") }
     val query = if (tab == CloudTab.SHELF) shelfQuery else historyQuery
@@ -274,16 +277,23 @@ internal fun NovelCopyCloudSheet(
     }
     val shelfPosition = key(lifetime, CloudTab.SHELF) { rememberLazyListState() }
     val historyPosition = key(lifetime, CloudTab.HISTORY) { rememberLazyListState() }
-    fun current(): Boolean = lifetime.isOpen() && owner?.isCurrent(account) == true &&
+    val visibleNow by rememberUpdatedState(active)
+    fun current(): Boolean = visibleNow && shown == tab && lifetime.isOpen() && owner?.isCurrent(account) == true &&
         account.access.value != CopySessionAccess.REJECTED
     fun load(refresh: Boolean = false) {
         if (!current()) return
-        val target = tab
         pages.load(scope, refresh, ::current, "拷贝云端记录暂时无法读取。") { page ->
-            if (target == CloudTab.SHELF) account.novelFavorites(page) else account.novelHistory(page)
+            if (shown == CloudTab.SHELF) account.novelFavorites(page) else account.novelHistory(page)
         }
     }
-    LaunchedEffect(lifetime, tab) { if (!pages.loaded && pages.error == null) load() }
+    // The two tabs keep independent pages and positions, never two active reads.
+    // Returning only finishes an interrupted first page. Failures and subsequent
+    // pages still require the original explicit retry or load-more action.
+    LaunchedEffect(lifetime, tab, active) {
+        if (!active || tab != CloudTab.SHELF) shelf.cancel()
+        if (!active || tab != CloudTab.HISTORY) history.cancel()
+        if (active && !pages.loaded && pages.error == null) load()
+    }
     DisposableEffect(lifetime) { onDispose { lifetime.close(); shelf.cancel(); history.cancel() } }
 
     MotionBottomSheet(onDismissRequest = {

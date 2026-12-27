@@ -1,6 +1,5 @@
 package dev.mangaflow.galgame
 
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -31,6 +30,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -572,23 +572,39 @@ internal class GalGameLibrary(private val context: PlatformContext) {
     fun runningGame(id: String): GalRunningSession? = sessions[id]?.takeUnless { it.finishing || it.completion.isCompleted }
     var activeSaveGame by mutableStateOf<String?>(null)
         private set
+    var saveStorageRevision by mutableStateOf(0L)
+        private set
     var autoSnapshotFailures by mutableStateOf<Map<String, String>>(emptyMap())
         private set
-    var items by mutableStateOf<List<GalGame>?>(null)
-        private set
-    // One index per immutable library publication. Old jobs may only populate the
-    // snapshot they captured, never the replacement installed by an edit or restore.
-    val browseSnapshot by derivedStateOf { GalLibrarySnapshot(items.orEmpty()) }
+    // Publish rows and their indexes together, only after a successful read or commit.
+    // Retain null for unreadable libraries so an empty browse pane can never authorize a write.
+    private var published by mutableStateOf<GalLibrarySnapshot?>(null)
+    private val unavailable by lazy { GalLibrarySnapshot(this, emptyList()) }
+    val items: List<GalGame>? get() = published?.items
+    val browseSnapshot get() = published ?: unavailable
+    fun currentGame(id: String): GalGame? = published?.byId?.get(id)
     var loaded by mutableStateOf(false)
         private set
     val unreadable: Boolean get() = loaded && items == null
 
     suspend fun load() = writeLock.withLock {
         if (loaded) return@withLock
-        items = withContext(Dispatchers.IO) { runCatching { readGames(prefs.getString("games", null)) }.getOrNull() }
-        autoSnapshotFailures = items.orEmpty().mapNotNull { game ->
-            game.lastSettlement?.failure?.takeIf { game.autoSnapshotOnExit }?.let { game.id to it }
-        }.toMap()
+        val (snapshot, failures) = withContext(Dispatchers.IO) {
+            val rows = try {
+                readGames(prefs.getString("games", null))
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
+            }
+            ensureActive()
+            val pending = rows.orEmpty().mapNotNull { game ->
+                game.lastSettlement?.failure?.takeIf { game.autoSnapshotOnExit }?.let { game.id to it }
+            }.toMap()
+            rows?.let { GalLibrarySnapshot(this@GalGameLibrary, it) } to pending
+        }
+        published = snapshot
+        autoSnapshotFailures = failures
         loaded = true
     }
 
@@ -713,26 +729,41 @@ internal class GalGameLibrary(private val context: PlatformContext) {
     fun onlineEntry(game: GalOnlineGame): GalGame? = items.orEmpty().findOnline(game)
 
     /** Index the current immutable snapshot once. Keep the same ambiguity rules as the save path. */
-    inner class DiscoveryLookup(rows: List<GalGame>, private val byId: Map<String, GalGame> = rows.associateBy(GalGame::id)) {
-        // The common case needs only exact pages. Keep page order ahead of manual
-        // references, and avoid materialising either external index for a missing id.
-        private val pages by lazy {
-            val direct = mutableMapOf<String, MutableList<GalGame>>()
-            val references = mutableMapOf<String, MutableList<GalGame>>()
+    inner class DiscoveryLookup(rows: List<GalGame>) {
+        val byId: Map<String, GalGame>
+        val lastHostRequest: String?
+        private val byPage = mutableMapOf<String, MutableList<GalGame>>()
+        private val byReference = mutableMapOf<String, MutableList<GalGame>>()
+        private val byVndb = mutableMapOf<String, MutableList<GalGame>>()
+        private val byBangumi = mutableMapOf<Int, MutableList<GalGame>>()
+
+        init {
+            // One pass on the library IO dispatcher. Keep page order ahead of manual
+            // references and keep all competing versions for ambiguity checks.
+            val ids = mutableMapOf<String, GalGame>()
+            var latest: GalGame? = null
             for (row in rows) {
-                row.onlinePage?.let { direct.getOrPut(it) { mutableListOf() }.add(row) }
-                row.catalogReference?.let { references.getOrPut(it.page) { mutableListOf() }.add(row) }
+                ids[row.id] = row
+                row.onlinePage?.let { byPage.getOrPut(it) { mutableListOf() }.add(row) }
+                row.catalogReference?.let { byReference.getOrPut(it.page) { mutableListOf() }.add(row) }
+                row.vndbId?.let { byVndb.getOrPut(it) { mutableListOf() }.add(row) }
+                row.bangumiId?.takeIf { it > 0 }?.let { byBangumi.getOrPut(it) { mutableListOf() }.add(row) }
+                if (row.requestedRunner?.inKayo == true && (latest == null || row.lastRequestAt > latest.lastRequestAt))
+                    latest = row
             }
-            direct to references
+            byId = ids
+            lastHostRequest = latest?.id
         }
-        private val byPage get() = pages.first
-        private val byReference get() = pages.second
-        private val byVndb by lazy { rows.asSequence().filter { it.vndbId != null }.groupBy { it.vndbId } }
-        private val byBangumi by lazy { rows.asSequence().filter { (it.bangumiId ?: 0) > 0 }.groupBy { it.bangumiId } }
 
         fun mayContain(game: GalOnlineGame): Boolean = game.stageId in byId || game.pageUrl in byPage || game.pageUrl in byReference ||
             (game.catalogVndbId != null && game.catalogVndbId in byVndb) ||
             (game.bangumiId != null && game.bangumiId in byBangumi)
+
+        fun mayContainHidden(game: GalOnlineGame): Boolean =
+            byId[game.stageId]?.hidden == true || byPage[game.pageUrl]?.any(GalGame::hidden) == true ||
+                byReference[game.pageUrl]?.any(GalGame::hidden) == true ||
+                game.catalogVndbId?.let { byVndb[it]?.any(GalGame::hidden) } == true ||
+                game.bangumiId?.let { byBangumi[it]?.any(GalGame::hidden) } == true
 
         private fun indexedMatches(game: GalOnlineGame): List<GalGame> {
             val vn = game.catalogVndbId?.let { byVndb[it] }.orEmpty()
@@ -791,7 +822,7 @@ internal class GalGameLibrary(private val context: PlatformContext) {
             val matched = current.findOnline(online)
             val existing = if (expected == null) matched else current.firstOrNull { it.id == expected.id }
             existing.requireVisibleOnlineRecord()
-            val lookup = DiscoveryLookup(current)
+            val lookup = browseSnapshot.lookup
             if (existing != expected || online !in origins ||
                 existing == null && origins.any(lookup::mayContain) ||
                 existing != null && existing !in lookup.visibleEditions(origins))
@@ -815,7 +846,7 @@ internal class GalGameLibrary(private val context: PlatformContext) {
         val existing = current.findOnline(game)
         existing.requireVisibleOnlineRecord()
         if (favorite || origins.isNotEmpty()) {
-            val lookup = DiscoveryLookup(current)
+            val lookup = browseSnapshot.lookup
             if (existing != null || origins.any(lookup::mayContain))
                 throw GalLibraryConflict("游戏库已变化，请重新核对要操作的版本。")
         }
@@ -978,7 +1009,7 @@ internal class GalGameLibrary(private val context: PlatformContext) {
 
     suspend fun exportLibraryJson(selection: List<GalGame>, includeHidden: Boolean, includeNotes: Boolean): String {
         val snapshot = writeLock.withLock {
-            val current = checkNotNull(items) { "无法读取既有游戏库。" }.associateBy(GalGame::id)
+            val current = checkNotNull(published) { "无法读取既有游戏库。" }.byId
             check(selection.isNotEmpty() && selection.all { it == current[it.id] && (includeHidden || !it.hidden) }) {
                 "游戏库已更新，请重新确认导出范围。"
             }
@@ -1048,7 +1079,7 @@ internal class GalGameLibrary(private val context: PlatformContext) {
         expected: GalGame, origins: List<GalOnlineGame>, automatic: Boolean = false,
     ) = mutate(touchGalOwner(origins)) { current ->
         val target = current.firstOrNull { it.id == expected.id }
-        val lookup = if (origins.isEmpty()) null else DiscoveryLookup(current)
+        val lookup = if (origins.isEmpty()) null else browseSnapshot.lookup
         if (target == null || !target.sameEditorFields(expected) || target.favorite != expected.favorite ||
             lookup != null && target !in lookup.visibleEditions(origins) ||
             automatic && (lookup == null || !lookup.automaticEdition(origins.first(), origins, target)))
@@ -1607,6 +1638,8 @@ internal class GalGameLibrary(private val context: PlatformContext) {
             return operation()
         } finally {
             invalidateSaveReview(id)
+            // A failed restore may still have produced a safety snapshot.
+            saveStorageRevision++
             activeSaveGame = null
         }
     }
@@ -1641,12 +1674,13 @@ internal class GalGameLibrary(private val context: PlatformContext) {
                 throw GalLibraryConflict("TouchGal 授权已变化，请重新核对作品。")
         }
         verifyAccount()
-        val current = checkNotNull(items) { "无法读取既有游戏库。" }
+        val snapshot = checkNotNull(published) { "无法读取既有游戏库。" }
+        val current = snapshot.items
         val proposed = transform(current)
         if (proposed == current) return@withLock
         withContext(NonCancellable) {
             val next = withContext(Dispatchers.IO) {
-                val byId by lazy { current.associateBy(GalGame::id) }
+                val byId = snapshot.byId
                 val checked = proposed.mapIndexed { index, game ->
                     val old = current.getOrNull(index)
                     if (game === old) return@mapIndexed game
@@ -1662,21 +1696,22 @@ internal class GalGameLibrary(private val context: PlatformContext) {
                 }
                 val json = JSONArray()
                 checked.forEach { json.put(encodeGalGame(it)) }
+                val indexed = GalLibrarySnapshot(this@GalGameLibrary, checked)
                 verifyAccount()
                 check(prefs.edit().putString("games", json.toString()).commit()) { "无法保存游戏库。" }
-                checked
+                indexed
             }
-            items = next
+            published = next
         }
     }
 
-    private fun readGames(raw: String?): List<GalGame>? {
+    private suspend fun readGames(raw: String?): List<GalGame> {
         if (raw == null) return emptyList()
-        return runCatching {
-            val entries = JSONArray(raw)
-            List(entries.length()) { index ->
-                decodeGalGame(entries.getJSONObject(index)).validateSettlement().also { require(it.title.isNotBlank()) }
-            }.distinctBy { it.id }
-        }.getOrNull()
+        val owner = currentCoroutineContext()
+        val entries = JSONArray(raw)
+        return List(entries.length()) { index ->
+            if (index % 32 == 0) owner.ensureActive()
+            decodeGalGame(entries.getJSONObject(index)).validateSettlement().also { require(it.title.isNotBlank()) }
+        }.distinctBy { it.id }
     }
 }

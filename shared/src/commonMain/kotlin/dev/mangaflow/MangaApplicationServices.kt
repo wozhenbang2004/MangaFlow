@@ -60,6 +60,8 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -106,8 +108,14 @@ internal class MangaApplicationServices private constructor(context: PlatformCon
     /** Diagnostics must not initialize an unused anime controller or native player. */
     fun peekAnimeNativeVideoStatistics() =
         if (animeOwner.isInitialized()) animeOwner.value.peekNativeVideoStatistics() else null
-    // One process-owned Steam client restores encrypted refresh credentials on application
-    // startup rather than waiting for the wallpaper screen to be opened.
+    // A background worker also creates this singleton. Only the app window needs to
+    // bootstrap the wallpaper account, which may load native code or start a transfer.
+    private val windowDrawn = CompletableDeferred<Unit>()
+    internal fun onWindowDrawn() {
+        if (windowDrawn.complete(Unit) && platformKind != PlatformKind.IOS) {
+            scope.launch(Dispatchers.IO) { steamWallpaperClient }
+        }
+    }
     private val steamOwner = lazy { dev.mangaflow.storage.createSteamWallpaperClient(application) }
     val steamWallpaperClient: dev.mangaflow.storage.SteamWallpaperClient get() = steamOwner.value
     fun flushAnimePlayback() { if (animeOwner.isInitialized()) animeOwner.value.flushPlayback() }
@@ -180,7 +188,12 @@ internal class MangaApplicationServices private constructor(context: PlatformCon
     val preparations = ChapterPreparationStore(application, repository, downloads, scope, ::awaitSourcesReady)
 
     init {
-        if (platformKind != PlatformKind.IOS) scope.launch(Dispatchers.IO) { novels }
+        // Resume the download journal even in a worker-only process with no frame clock.
+        // A worker or a direct novel route can always obtain the same lazy owner immediately.
+        if (platformKind != PlatformKind.IOS) scope.launch(Dispatchers.IO) {
+            withTimeoutOrNull(1_500L) { windowDrawn.await() }
+            novels
+        }
         scope.launch {
             ExperiencePolicyStore.get(application).state.map { it.foreground }.distinctUntilChanged().collect { active ->
                 mangaTracking.setActive(active)
@@ -197,7 +210,6 @@ internal class MangaApplicationServices private constructor(context: PlatformCon
                 }
             }
         }
-        scope.launch(Dispatchers.IO) { steamWallpaperClient }
         // Register persisted enhanced media even before the anime workspace is opened.
         scope.launch(Dispatchers.IO) {
             animeEnhancements

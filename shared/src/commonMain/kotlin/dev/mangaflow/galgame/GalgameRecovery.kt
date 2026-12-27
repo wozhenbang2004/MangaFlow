@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -46,6 +47,11 @@ internal fun galInForeground(): Boolean {
     val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
     return lifecycle.isAtLeast(Lifecycle.State.STARTED)
 }
+
+/** The detail pane can remain composed offscreen to preserve drafts and scroll.
+ * Scope only passive reads and artwork to it. Transfers, saves and play sessions
+ * have independent owners and must survive covering or collapsing the pane. */
+internal val LocalGalDetailReads = compositionLocalOf { false }
 
 internal fun Exception.galConnectionFailure(): Boolean {
     if (galAccessDenied() || galStatus() != null || galRetryWindow() != null) return false

@@ -1,7 +1,6 @@
 package dev.mangaflow.galgame
 
 import androidx.compose.animation.core.animateFloatAsState
-import dev.mangaflow.ui.platform.softwareBitmap
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
@@ -54,7 +53,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
 import androidx.compose.runtime.movableContentOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -94,11 +92,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil3.compose.rememberAsyncImagePainter
-import coil3.request.ImageRequest
-import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.PlatformKind
-import dev.mangaflow.platform.imagePlatformContext
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.ActionMenuEntry
 import dev.mangaflow.ui.MediaCoverRetry
@@ -180,6 +174,7 @@ internal fun GalWorkDetailLayout(
     state: SaveableStateHolder,
     modifier: Modifier,
     profileVisible: Boolean,
+    onPaneVisible: (Boolean) -> Unit,
     onProfile: () -> Unit,
     profileSheet: @Composable (GalDetailArt?) -> Unit,
     stageActivity: String?,
@@ -246,7 +241,11 @@ internal fun GalWorkDetailLayout(
         val defaultPane = initialTab != GalDetailTab.OVERVIEW || usableWidth >= 960.dp && usableHeight >= 430.dp
         val paneOpen = landscape && (paneChoice ?: defaultPane)
         var paneVisited by rememberSaveable(visitId) { mutableStateOf(false) }
-        SideEffect { if ((paneOpen || !landscape) && !paneVisited) paneVisited = true }
+        SideEffect {
+            val visible = paneOpen || !landscape
+            if (visible && !paneVisited) paneVisited = true
+            onPaneVisible(visible)
+        }
         val focus = LocalFocusManager.current
         var paneFocused by remember(visitId) { mutableStateOf(false) }
         val expandFocus = remember { FocusRequester() }
@@ -315,8 +314,12 @@ internal fun GalWorkDetailLayout(
         // draws this painter too, so it never needs to fetch a second copy of the same picture.
         val sceneHeight = (usableHeight * .39f).coerceIn(
             minOf(192.dp * fontScale, usableHeight * .48f, 340.dp), 388.dp)
+        val largeType = fontScale - 1f
+        val minReader = 284.dp + 120.dp * largeType
+        val minStage = 240.dp + 110.dp * largeType
+        val fullReader = landscape && usableWidth < minReader + minStage
         val artwork = rememberGalDetailArt(picture, maxWidth,
-            if (landscape) maxHeight else sceneHeight, active)
+            if (landscape) maxHeight else sceneHeight, active && (profileVisible || !fullReader || !paneOpen))
         Surface(Modifier.fillMaxSize().motionInputGate(active && !profileVisible), color = DetailSceneNight) {
             CompositionLocalProvider(LocalGalCompactDetail provides compact) {
                 MaterialTheme(typography = bodyTypography) {
@@ -327,10 +330,6 @@ internal fun GalWorkDetailLayout(
                         else -> 28.dp
                     }
                     if (landscape) {
-                        val largeType = fontScale - 1f
-                        val minReader = 284.dp + 120.dp * largeType
-                        val minStage = 240.dp + 110.dp * largeType
-                        val fullReader = usableWidth < minReader + minStage
                         val readerWidth = if (fullReader) usableWidth else
                             (usableWidth * if (compact) .48f else .44f)
                                 .coerceIn(minReader, minOf(maxOf(800.dp, minReader), usableWidth - minStage))
@@ -682,31 +681,22 @@ internal class GalDetailArt(
 }
 
 @Composable
-internal fun rememberGalDetailArt(picture: GalCoverState, width: Dp, height: Dp, visible: Boolean = true): GalDetailArt? {
-    val source = picture.source ?: return null
-    val context = LocalMangaContext.current
+internal fun rememberGalDetailArt(picture: GalCoverState, width: Dp, height: Dp, visible: Boolean): GalDetailArt? {
+    if (picture.source == null) return null
+    val active = visible && galInForeground()
     val density = LocalDensity.current
     val targetWidth = with(density) { coverDecodeSize(width, 1f).width }
         .coerceAtMost(if (MangaHazeRuntime.isLowRamDevice) 1088 else 1600)
     val targetHeight = with(density) { coverDecodeSize(height, 1f).height }
         .coerceAtMost(if (MangaHazeRuntime.isLowRamDevice) 896 else 1200)
-    val revision = picture.revision
-    val request = remember(context, picture, source, targetWidth, targetHeight, revision) {
-        picture.request(ImageRequest.Builder(imagePlatformContext(context)).size(targetWidth, targetHeight).softwareBitmap(), source)
-    }
-    key(picture, request, revision) {
-        rememberAsyncImagePainter(request, contentScale = ContentScale.Fit, onSuccess = { result ->
-            val image = result.result.image
-            picture.accept(source, revision, result.painter, image.width, image.height, image)
-        }, onError = { picture.reject(source, revision) })
-    }
+    if (active) picture.LoadScene(targetWidth, targetHeight, forTone = true, software = true)
     val image = picture.decoded
     // The stage and the sheet use one sample from this decoded source. Keep the
     // local jacket out of the discovery cache, including on a failed-source retry.
     val access = LocalPlatformAccessibilityPreferences.current
     val tone = if (image != null && !access.increaseContrast && !access.reduceTransparency)
         remember(picture, image.source) { GalDiscoveryTone() } else null
-    if (visible) tone?.Sample(image)
+    if (active) tone?.Sample(image)
     val motion = LocalMotionEnabled.current
     val opacity = animateFloatAsState(if (image == null) 0f else 1f, if (motion)
         tween(MangaMotion.Content, easing = MangaMotion.EnterEasing) else snap(), label = "gal-detail-artwork")

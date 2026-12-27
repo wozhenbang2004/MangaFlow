@@ -27,6 +27,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.key
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -79,25 +80,30 @@ internal data class MangaMetricState(
 )
 
 internal val LocalMangaMetrics = compositionLocalOf { MangaMetricState() }
+internal val LocalMangaMetricsVisible = compositionLocalOf { true }
 
 /** Subscribe at the score's own scope; another book's response must not redraw the app. */
 @Composable
 internal fun observedMangaMetrics(manga: Manga, requestDelay: Long = 180L): List<MangaMetric> {
     val state = LocalMangaMetrics.current
+    if (!LocalMangaMetricsVisible.current) {
+        // Keep the last ink during an exit transition without holding a provider lease.
+        return remember(state, manga.id) { state.values.value[manga.id].orEmpty() }
+    }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    LaunchedEffect(manga, state, lifecycle, requestDelay) {
-        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            delay(requestDelay)
-            state.request(manga)
-            try { awaitCancellation() } finally { state.release(manga.id) }
+    return key(state, manga.id) {
+        LaunchedEffect(manga, lifecycle, requestDelay) {
+            lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                delay(requestDelay)
+                state.request(manga)
+                try { awaitCancellation() } finally { state.release(manga.id) }
+            }
         }
+        // The first frame of a recycled cell belongs to this work, even before collection starts.
+        val updates = remember { state.values.map { it[manga.id].orEmpty() }.distinctUntilChanged() }
+        val initial = remember { state.values.value[manga.id].orEmpty() }
+        updates.collectAsStateWithLifecycle(initialValue = initial).value
     }
-    val updates = remember(state, manga.id) {
-        state.values.map { it[manga.id].orEmpty() }.distinctUntilChanged()
-    }
-    val initialMetrics = remember(state, manga.id) { state.values.value[manga.id].orEmpty() }
-    val metrics by updates.collectAsStateWithLifecycle(initialValue = initialMetrics)
-    return metrics
 }
 
 private data class MetricToken(

@@ -7,6 +7,7 @@ import dev.mangaflow.novel.NovelBlock
 import dev.mangaflow.novel.NovelDocument
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlin.coroutines.CoroutineContext
 
 internal data class NovelFindMatch(val index: Int, val start: Int)
 
@@ -67,15 +68,38 @@ internal suspend fun NovelDocument.findOccurrences(query: String): NovelFindResu
 
 /** A ruler stop is temporary. Only the native paragraph index and UTF-16 offset leave this class.
  * Short paragraphs and images retain their one-to-one relationship with the ruler. */
-internal class NovelTextRuler(private val document: NovelDocument) {
+internal class NovelTextRuler(val document: NovelDocument, worker: CoroutineContext? = null) {
     private val blocks = document.blocks
-    private val starts = if (blocks.none { it is NovelBlock.Text && it.text.length >= 320 }) null
-        else IntArray(blocks.size + 1).also { values ->
-            blocks.forEachIndexed { index, block ->
-                val length = (block as? NovelBlock.Text)?.text?.length ?: 0
-                values[index + 1] = values[index] + if (length < 320) 1 else 1 + length / 120
+    private val starts: IntArray?
+    val illustrationBlocks: List<Int>
+    val lastSpokenBlock: Int
+
+    // Build the chapter's navigation metadata once, before publishing its body.
+    // Plain text chapters with short paragraphs allocate no per-block index.
+    init {
+        val images = mutableListOf<Int>()
+        var spoken = -1
+        var values: IntArray? = null
+        for ((index, block) in blocks.withIndex()) {
+            if (index % 128 == 0) worker?.ensureActive()
+            val text = (block as? NovelBlock.Text)?.text
+            if (block is NovelBlock.Image) images.add(index)
+            if (text != null && text.isNotBlank()) spoken = index
+            val length = text?.length ?: 0
+            if (length >= 320 && values == null) {
+                val stops = IntArray(blocks.size + 1)
+                for (prior in 1..index) {
+                    if (prior % 512 == 0) worker?.ensureActive()
+                    stops[prior] = prior
+                }
+                values = stops
             }
+            if (values != null) values[index + 1] = values[index] + if (length < 320) 1 else 1 + length / 120
         }
+        starts = values
+        illustrationBlocks = images
+        lastSpokenBlock = spoken
+    }
 
     val expanded get() = starts != null
     val last = ((starts?.last() ?: blocks.size) - 1).coerceAtLeast(0)

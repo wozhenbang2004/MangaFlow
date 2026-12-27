@@ -28,6 +28,7 @@ import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.platform.PlatformNotices
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -109,8 +110,12 @@ private fun GalGuideBrowse(workId: String) {
     var visitedCursors by remember { mutableStateOf(emptySet<String>()) }
     var attempt by remember { mutableStateOf(0) }
     var selectedId by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(context, workId, requestedCursor, attempt) {
-        listGalGuides(context, workId, requestedCursor).fold(onSuccess = { page ->
+    val visible = LocalGalDetailReads.current && selectedId == null
+    LaunchedEffect(context, workId, requestedCursor, attempt, visible) {
+        if (!visible || !loading) return@LaunchedEffect
+        val result = listGalGuides(context, workId, requestedCursor)
+        ensureActive()
+        result.fold(onSuccess = { page ->
             guides = (guides + page.guides).distinctBy(GalGuideSummary::id)
             requestedCursor?.let { visitedCursors = visitedCursors + it }
             nextCursor = page.next?.takeUnless { it in visitedCursors }
@@ -150,7 +155,13 @@ private fun GalGuideReader(workId: String, id: String) {
     val context = LocalMangaContext.current
     var detail by remember { mutableStateOf<Result<GalGuideDetail>?>(null) }
     var attempt by remember { mutableStateOf(0) }
-    LaunchedEffect(context, workId, id, attempt) { detail = loadGalGuide(context, workId, id) }
+    val visible = LocalGalDetailReads.current
+    LaunchedEffect(context, workId, id, attempt, visible) {
+        if (!visible || detail != null) return@LaunchedEffect
+        val loaded = loadGalGuide(context, workId, id)
+        ensureActive()
+        detail = loaded
+    }
     val result = detail
     val loaded = result?.getOrNull()
     when {
@@ -285,12 +296,15 @@ private suspend fun loadGalGuide(context: PlatformContext, workId: String, id: S
     }
 
 private suspend fun <T> readGuide(context: PlatformContext, url: HttpUrl, parse: (JSONObject) -> T): Result<T> = try {
+    check(!galOffline(context))
     val routes = DownloadRoutingStore.get(context)
     val route = routes.sourceSnapshot(GUIDE_ROUTE)
     val value = withTimeoutOrNull(15_000) {
-        withContext(Dispatchers.Default) {
-            val http = AnimeHttp(GUIDE_ROUTE, route)
-            try { parse(http.json(url, AnimeSourceStage.METADATA, sameOriginRedirects = true)) } finally { http.close() }
+        withGalReadLimit(GalSource.KUNGAL) {
+            withContext(Dispatchers.Default) {
+                val http = AnimeHttp(GUIDE_ROUTE, route)
+                try { parse(http.json(url, AnimeSourceStage.METADATA, sameOriginRedirects = true)) } finally { http.close() }
+            }
         }
     } ?: error("攻略请求超时。")
     check(routes.sourceSnapshot(GUIDE_ROUTE) == route)

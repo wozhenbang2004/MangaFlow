@@ -80,7 +80,7 @@ private fun GalKungalWallPanel(wall: GalKungalWall) {
     var attempt by remember(wall) { mutableStateOf(0) }
     var loading by remember(wall) { mutableStateOf(true) }
     var issue by remember(wall) { mutableStateOf<GalCommunityIssue?>(null) }
-    val foreground = galInForeground()
+    val foreground = LocalGalDetailReads.current
     LaunchedEffect(context, wall, requested, attempt, foreground) {
         if (!loading || !foreground) return@LaunchedEffect
         if (galOffline(context)) {

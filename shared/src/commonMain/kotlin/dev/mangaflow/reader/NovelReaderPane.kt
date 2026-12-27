@@ -96,6 +96,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.structuralEqualityPolicy
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -164,6 +165,7 @@ import dev.mangaflow.experience.readerPageRequest
 import dev.mangaflow.experience.readerPreviewSize
 import dev.mangaflow.net.HttpUrl.Companion.toHttpUrlOrNull
 import dev.mangaflow.MangaApplicationServices
+import dev.mangaflow.novel.LocalNovelCoversAttached
 import dev.mangaflow.novel.NovelAdjacentChapter
 import dev.mangaflow.novel.NovelBlock
 import dev.mangaflow.novel.NovelBookBackEffect
@@ -394,14 +396,15 @@ internal fun NovelReaderPane(
     readingClock: NovelReadingClock? = null,
     onUseSaved: ((NovelSaveIssue) -> Unit)? = null,
     ownsPosition: () -> Boolean = { true },
+    prepared: NovelTextRuler? = null,
 ) {
     val context = LocalMangaContext.current
     val settings = remember(context) { MangaApplicationServices.get(context).novelReadingAppearance }
     // The workspace supplies the book/chapter key. Keep the potentially large document out of
     // Compose's compound-key hashing while still resetting when a new body replaces it.
-    val documentKey = remember(sourceId, document) { Any() }
-    key(documentKey) {
-        NovelChapterReadingSurface(bookTitle, chapterTitle, document, position, textOffset, allowEntrySave, saveIssue,
+    val ruler = prepared?.takeIf { it.document === document } ?: remember(document) { NovelTextRuler(document) }
+    key(sourceId, ruler) {
+        NovelChapterReadingSurface(bookTitle, chapterTitle, ruler, position, textOffset, allowEntrySave, saveIssue,
             settings.appearance, settings.saveFailed,
             settings::update, onPosition, onBack, onDirectory, onPrevious, onNext, startListening, onDownload,
             bookmarkedPositions, onBookmark, findRequest, canDownload, sourceId, onChapterRead, loadingChapterDirection,
@@ -413,7 +416,7 @@ internal fun NovelReaderPane(
 private fun NovelChapterReadingSurface(
     bookTitle: String,
     chapterTitle: String,
-    document: NovelDocument,
+    ruler: NovelTextRuler,
     position: Int,
     textOffset: Int,
     allowEntrySave: Boolean,
@@ -463,8 +466,8 @@ private fun NovelChapterReadingSurface(
     val imageLimit by remember(imagePolicy) {
         imagePolicy.state.map { IntSize(it.runtime.previewWidthPx, it.runtime.previewHeightPx) }.distinctUntilChanged()
     }.collectAsState(initial = imagePolicy.state.value.runtime.let { IntSize(it.previewWidthPx, it.previewHeightPx) })
+    val document = ruler.document
     val lastIndex = document.blocks.lastIndex.coerceAtLeast(0)
-    val ruler = remember(document) { NovelTextRuler(document) }
     val entryBlock = position.coerceIn(0, lastIndex)
     val list = rememberLazyListState(entryBlock)
     val atChapterStart by remember(list) { derivedStateOf { !list.canScrollBackward } }
@@ -583,14 +586,24 @@ private fun NovelChapterReadingSurface(
     val needle = findQuery.trim()
     val highlight = if (paper.luminance() > .5f) Color(0xFFF4D98D) else Color(0xFF653F10)
     // An address can occur repeatedly. Only the original block identifies where to return.
-    val illustrationBlocks = remember(document) {
-        document.blocks.indices.filter { document.blocks[it] is NovelBlock.Image }
-    }
+    val illustrationBlocks = ruler.illustrationBlocks
     val images = illustrationBlocks.size
     val speech = remember { NovelSpeech(appearance.speechRate) }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val lifecycleState by lifecycle.currentStateAsState()
+    val artworkAttached = LocalNovelCoversAttached.current && lifecycleState.isAtLeast(Lifecycle.State.STARTED)
+    val artworkRetired = active && lifecycleState.isAtLeast(Lifecycle.State.RESUMED) && !artworkAttached
+    if (artworkRetired && selectedImage != null) LaunchedEffect(Unit) {
+        selectedImage = null
+        showPlatformMessage(imageContext, "账号或线路已变化，请返回目录后重新打开插图。")
+    }
     fun openIllustrations(block: Int) {
         if (images == 0 || !active || seeking || turning || selectedImage != null ||
             pendingJump != null || railInput != null) return
+        if (!artworkAttached) {
+            if (artworkRetired) showPlatformMessage(imageContext, "账号或线路已变化，请返回目录后重新打开插图。")
+            return
+        }
         val result = illustrationBlocks.binarySearch(block)
         val start = if (result >= 0) result else (-result - 1).coerceAtMost(images - 1)
         speech.pause()
@@ -602,12 +615,8 @@ private fun NovelChapterReadingSurface(
         speech.changeRate()
         updateAppearance(appearance.copy(speechRate = speech.speed))
     }
-    val lastSpokenBlock = remember(document) {
-        document.blocks.indexOfLast { it is NovelBlock.Text && it.text.isNotBlank() }
-    }
+    val lastSpokenBlock = ruler.lastSpokenBlock
     val canNarrate = speech.playing || readingBlock <= lastSpokenBlock
-    val lifecycle = LocalLifecycleOwner.current.lifecycle
-    val lifecycleState by lifecycle.currentStateAsState()
     val positionChanged = saveIssue?.changed != null
     LaunchedEffect(positionChanged) {
         if (positionChanged) {
@@ -1290,6 +1299,7 @@ private fun NovelChapterReadingSurface(
                                     }
                                     is NovelBlock.Image -> NovelIllustration(block, sourceId, imageLimit, ink, windowHeight,
                                         illustrationBlocks.binarySearch(index) + 1, images,
+                                        list, index, artworkAttached, active && !turning && selectedImage == null,
                                         onOpen = { openIllustrations(index) })
                                 }
                                 if (index == lastIndex) NovelChapterEnd(
@@ -1599,7 +1609,7 @@ private fun NovelChapterReadingSurface(
         selectedImage?.let { visit ->
             key(visit) {
                 NovelIllustrationGallery(chapterTitle, document, illustrationBlocks, visit.startPage,
-                    sourceId, imageLimit, active && !turning,
+                    sourceId, imageLimit, artworkAttached && active && !turning,
                     onDismiss = { if (selectedImage === visit) selectedImage = null },
                     onLocate = { index ->
                         if (active && !turning && selectedImage === visit && document.blocks.getOrNull(index) is NovelBlock.Image) {
@@ -2135,12 +2145,14 @@ internal fun rememberNovelIllustrationRequest(
     preview: IntSize,
     attempt: Int = 0,
     failure: MutableState<Boolean>? = null,
+    attached: Boolean = true,
 ): ImageRequest? {
     val context = LocalMangaContext.current
     val motion = LocalMotionEnabled.current
     // Only a user retry may bypass an existing entry. A later resize of a
     // successful retry should reuse the fresh original like a normal request.
     val refresh = remember(image, sourceId, attempt) { mutableStateOf(attempt > 0) }
+    if (!attached) return null
     return remember(context, image, sourceId, preview, attempt, motion, failure) {
         val address = novelMediaUrl(image.url, "")?.toHttpUrlOrNull()
         val model = address?.toString() ?: image.url.takeIf { it.startsWith("file:///") } ?: return@remember null
@@ -2161,7 +2173,9 @@ internal fun rememberNovelIllustrationRequest(
                     if (address != null) diskCachePolicy(CachePolicy.WRITE_ONLY)
                 }
                 if (failure != null || attempt > 0) listener(
-                    onSuccess = { _, _ -> refresh.value = false },
+                    // A retry belongs to one actual load, not every later attachment
+                    // of the same pager cell after backgrounding or a resize.
+                    onStart = { refresh.value = false },
                     onError = { _, _ -> failure?.value = true },
                 )
             }
@@ -2172,49 +2186,64 @@ internal fun rememberNovelIllustrationRequest(
 @Composable
 private fun NovelIllustration(
     image: NovelBlock.Image, sourceId: String, limit: IntSize, ink: Color, windowHeight: Dp,
-    number: Int, count: Int, onOpen: () -> Unit,
+    number: Int, count: Int, list: LazyListState, index: Int, attached: Boolean, interactive: Boolean, onOpen: () -> Unit,
 ) {
     var attempt by remember(image, sourceId) { mutableIntStateOf(0) }
+    // LazyColumn also composes off-screen neighbours. Measure their exact slots
+    // without creating requests or assigning them visible reader priority.
+    val visible by remember(list, index) {
+        derivedStateOf(structuralEqualityPolicy()) {
+            val layout = list.layoutInfo
+            layout.visibleItemsInfo.any { it.index == index && it.offset < layout.viewportEndOffset &&
+                it.offset + it.size > layout.viewportStartOffset }
+        }
+    }
+    val shown = attached && visible
     BoxWithConstraints(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
         val density = LocalDensity.current
         val viewport = with(density) { readerDecodeViewport(maxWidth.roundToPx(), 560.dp.roundToPx()) }
         val preview = readerPreviewSize(viewport.width, viewport.height, limit.width, limit.height)
-        val request = rememberNovelIllustrationRequest(image, sourceId, preview, attempt)
-        if (request == null) {
-            Text("这个插图地址不可用", Modifier.padding(12.dp), color = ink, style = MaterialTheme.typography.bodySmall)
-        } else {
-            // Image dimensions arrive asynchronously. Reserve both the page and
-            // caption from the start so decoding cannot move the paragraph below.
-            val reservedHeight = (maxWidth * 1.22f).coerceIn(150.dp, minOf(560.dp, windowHeight * .68f).coerceAtLeast(150.dp))
-            val wide = maxWidth >= 220.dp * density.fontScale.coerceAtLeast(1f)
-            key(image, sourceId, attempt) {
-                var displayReady by remember(preview) { mutableStateOf(false) }
-                var failed by remember(preview) { mutableStateOf(false) }
-                val busy = rememberDelayedBusy(!displayReady && !failed)
-                Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
-                    Box(Modifier.fillMaxWidth().height(reservedHeight), contentAlignment = Alignment.Center) {
+        // An off-screen measurement, a failed request and the decoded image all
+        // reserve the same height. Never let a decoder move the paragraph below.
+        val reservedHeight = (maxWidth * 1.22f).coerceIn(150.dp, minOf(560.dp, windowHeight * .68f).coerceAtLeast(150.dp))
+        val wide = maxWidth >= 220.dp * density.fontScale.coerceAtLeast(1f)
+        key(image, sourceId, attempt) {
+            var displayReady by remember(preview, shown) { mutableStateOf(false) }
+            var failed by remember(preview) { mutableStateOf(false) }
+            val decode = shown && !failed && (interactive || displayReady)
+            val request = rememberNovelIllustrationRequest(image, sourceId, preview, attempt, attached = decode)
+            val invalid = decode && request == null
+            Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+                Box(Modifier.fillMaxWidth().height(reservedHeight), contentAlignment = Alignment.Center) {
+                    if (request != null) {
                         AsyncImage(request, "本章第 ${number} 张插图，共 ${count} 张", modifier = Modifier.fillMaxSize(),
-                            contentScale = ContentScale.Fit, onSuccess = { displayReady = true; failed = false },
+                            contentScale = ContentScale.Fit, onSuccess = { displayReady = true },
                             onError = { displayReady = false; failed = true })
-                        if (busy) MotionBusyIndicator(Modifier.size(22.dp).semantics { contentDescription = "正在载入插图" },
-                            color = ink, strokeWidth = 2.dp)
-                        if (failed) Text("插图读取失败", color = ink, style = MaterialTheme.typography.bodySmall)
+                        if (rememberDelayedBusy(!displayReady))
+                            MotionBusyIndicator(Modifier.size(22.dp).semantics { contentDescription = "正在载入插图" },
+                                color = ink, strokeWidth = 2.dp)
+                    } else if (interactive && !attached) {
+                        Text("账号或线路已变化，请返回目录后重新打开插图。", Modifier.padding(12.dp),
+                            color = ink, style = MaterialTheme.typography.bodySmall)
+                    } else if (failed) Text("插图读取失败", color = ink, style = MaterialTheme.typography.bodySmall)
+                    else if (invalid) Icon(Icons.Outlined.ErrorOutline, null, Modifier.size(36.dp), tint = ink)
+                }
+                MotionTextButton(onClick = { if (failed) attempt++ else if (displayReady) onOpen() },
+                    enabled = shown && interactive && (failed || displayReady), modifier = Modifier.heightIn(min = 48.dp)) {
+                    if (wide) {
+                        Icon(if (failed || invalid) Icons.Outlined.ErrorOutline else Icons.Outlined.ZoomIn, null,
+                            Modifier.size(17.dp), tint = ink)
+                        Spacer(Modifier.width(6.dp))
                     }
-                    MotionTextButton(onClick = { if (failed) attempt++ else if (displayReady) onOpen() },
-                        enabled = failed || displayReady, modifier = Modifier.heightIn(min = 48.dp)) {
-                        if (wide) {
-                            Icon(if (failed) Icons.Outlined.ErrorOutline else Icons.Outlined.ZoomIn, null,
-                                Modifier.size(17.dp), tint = ink)
-                            Spacer(Modifier.width(6.dp))
-                        }
-                        val caption = when {
-                            failed -> "重试插图"
-                            displayReady -> "放大插图"
-                            else -> "正在载入"
-                        }
-                        Text(if (wide && count > 1) "$number / $count · $caption" else caption, color = ink,
-                            maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelMedium)
+                    val caption = when {
+                        interactive && !attached -> "已停止载入"
+                        invalid -> "插图地址不可用"
+                        failed -> "重试插图"
+                        displayReady -> "放大插图"
+                        else -> "正在载入"
                     }
+                    Text(if (wide && count > 1) "$number / $count · $caption" else caption, color = ink,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelMedium)
                 }
             }
         }

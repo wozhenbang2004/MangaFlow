@@ -11,7 +11,6 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -56,34 +55,38 @@ internal fun GalStoragePanel(
     onDismiss: () -> Unit,
 ) {
     val context = LocalMangaContext.current
-    val games = remember(library.items) { library.items.orEmpty().filterNot { it.hidden } }
-    val ids = remember(games) { games.map { it.id } }
+    val snapshot = library.browseSnapshot
+    val ids = remember(snapshot) { snapshot.items.mapNotNull { game -> if (game.hidden) null else game.id } }
     var revision by remember { mutableStateOf(0) }
-    var storage by remember(context) { mutableStateOf<GalManagedFiles?>(null) }
-    var reading by remember(context, revision, ids) { mutableStateOf(true) }
+    val changes = library.saveStorageRevision
+    var storage by remember(context, library, ids) { mutableStateOf<GalManagedFiles?>(null) }
+    var reading by remember(context, library, revision, ids, changes) { mutableStateOf(true) }
     var gameId by rememberSaveable { mutableStateOf<String?>(null) }
+    var addedAt by rememberSaveable { mutableStateOf<Long?>(null) }
     val list = rememberLazyListState()
-    val selection = gameId
-    val selected = if (selection == null) null else games.firstOrNull { it.id == selection }
-    LaunchedEffect(context, revision, ids, library.loaded) {
-        if (!library.loaded) return@LaunchedEffect
+    val selected = gameId?.let(snapshot.byId::get)?.takeIf { !it.hidden && it.addedAt == addedAt && canManage }
+    // Reviewing a backup does not change storage. Defer a new walk until a write
+    // finished, the visible set changed or the user requested a fresh count.
+    val visible = selected == null && galInForeground() && library.loaded
+    LaunchedEffect(context, library, revision, ids, changes, visible) {
+        if (!visible || !reading) return@LaunchedEffect
         storage = galManagedFiles(context, ids)
         reading = false
     }
-    val rows = remember(storage, games) {
-        val sizes = storage?.backupsByGame.orEmpty()
-        games.mapNotNull { game -> sizes[game.id]?.let { game to it } }
-            .sortedWith(compareByDescending<Pair<GalGame, Long>> { it.second }.thenBy { it.first.title })
-    }
-    if (selected != null && canManage) {
-        key(selected.id) {
-            GalPanel("存档 · ${selected.title}", onDismiss = { gameId = null; revision++ },
+    if (selected != null) {
+        key(selected.id, selected.addedAt) {
+            GalPanel("存档 · ${selected.title}", onDismiss = { gameId = null; addedAt = null },
                 dismissEnabled = library.activeSaveGame != selected.id) {
                 selected.libraryBuildLabel()?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
                 GalSaveControls(selected, library, enabled = true, initiallyExpanded = true)
             }
         }
         return
+    }
+    val rows = remember(storage, snapshot) {
+        storage?.backupsByGame.orEmpty().mapNotNull { (id, bytes) ->
+            snapshot.byId[id]?.takeUnless(GalGame::hidden)?.let { it to bytes }
+        }.sortedWith(compareByDescending<Pair<GalGame, Long>> { it.second }.thenBy { it.first.title })
     }
     GalPanel("游戏与存档空间", onDismiss, scrollContent = false, maximumWidth = 760.dp) {
         val desktop = platformKind == PlatformKind.DESKTOP
@@ -94,11 +97,11 @@ internal fun GalStoragePanel(
                     Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
                         val usage = storage
                         DiscoveryHeading("应用内受管文件") {
-                            MotionTextButton(onClick = { revision++ }, enabled = !reading) {
-                                Text(if (reading) "统计中" else if (usage == null) "重试" else "刷新")
+                            if (reading) GalLoadingLine("统计中")
+                            else MotionTextButton(onClick = { revision++ }) {
+                                Text(if (usage == null) "重试" else "刷新")
                             }
                         }
-                        if (reading) LinearProgressIndicator(Modifier.fillMaxWidth())
                         if (usage != null) {
                             Text(galTransferAmount(usage.total), style = MaterialTheme.typography.headlineMedium)
                             @Composable
@@ -131,7 +134,12 @@ internal fun GalStoragePanel(
                     }
                 }
                 items(rows, key = { "backup:${it.first.id}" }) { (game, bytes) ->
-                    MotionTextButton(onClick = { gameId = game.id }, enabled = canManage && !reading,
+                    MotionTextButton(onClick = {
+                        if (library.currentGame(game.id) == game && !game.hidden) {
+                            gameId = game.id
+                            addedAt = game.addedAt
+                        }
+                    }, enabled = canManage && !reading,
                         modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)) {
                         Column(Modifier.weight(1f)) {
                             Text(game.title, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)

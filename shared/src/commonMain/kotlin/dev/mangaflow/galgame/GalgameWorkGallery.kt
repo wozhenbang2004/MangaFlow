@@ -40,7 +40,6 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
-import coil3.compose.AsyncImage
 import coil3.network.NetworkHeaders
 import coil3.network.httpHeaders
 import coil3.request.ImageRequest
@@ -73,7 +72,7 @@ internal fun GalProfileGallery(
         Text("当前来源暂无可以显示的原画或截图。", color = MaterialTheme.colorScheme.onSurfaceVariant)
         return
     }
-    val byKind = images.groupBy(GalWorkImage::kind)
+    val byKind = remember(images) { images.groupBy(GalWorkImage::kind) }
     for (kind in GalWorkImageKind.entries) {
         val group = byKind[kind] ?: continue
         Text(kind.title, style = MaterialTheme.typography.titleMedium)
@@ -86,7 +85,7 @@ internal fun GalProfileGallery(
                     else if (portrait) 149.dp else 128.dp
                 val interaction = remember { MutableInteractionSource() }
                 Column(Modifier.width(width)) {
-                    AsyncImage(model = galGalleryImageRequest(image), contentDescription = image.label ?: kind.title,
+                    GalDetailImage(model = galGalleryImageRequest(image), description = image.label ?: kind.title,
                         contentScale = if (compact && portrait) ContentScale.Fit else ContentScale.Crop,
                         modifier = Modifier.fillMaxWidth().height(height)
                             .clip(RoundedCornerShape(10.dp)).background(MaterialTheme.colorScheme.surfaceContainer)
@@ -132,7 +131,7 @@ internal fun GalProfileGallery(
                     @Composable
                     fun PreviewImage(modifier: Modifier) {
                         Box(modifier, contentAlignment = Alignment.Center) {
-                            AsyncImage(model = galGalleryImageRequest(image), contentDescription = image.label ?: image.kind.title,
+                            GalDetailImage(model = galGalleryImageRequest(image), description = image.label ?: image.kind.title,
                                 modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
                         }
                     }

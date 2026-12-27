@@ -143,7 +143,6 @@ internal class BuiltInCatalogRead {
 internal class DocumentIndex(private val context: PlatformContext, private val scope: CoroutineScope) {
     private val mutex = Mutex()
     private val state = MutableStateFlow(DocumentCatalog())
-    val catalog = state.asStateFlow()
     private val scanLock = StorageLock()
     private val scan = MutableStateFlow<BuiltInCatalogRead?>(null)
     val builtInRead = scan.asStateFlow()
@@ -153,12 +152,18 @@ internal class DocumentIndex(private val context: PlatformContext, private val s
     private var completedRead = false
     private var cacheDirty = false
     private var parts: CacheParts? = null
-    private val restore = scope.launch(Dispatchers.IO) {
+    // The protected cache may span dozens of credential entries. Ordinary poster
+    // browsing and player setup do not need it. Both writers join this same load.
+    private val restore = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
         try {
             val raw = loadCache() ?: return@launch
             state.value = DocumentCatalog(Json.parseToJsonElement(raw).jsonArray.map { DocumentSource.decode(it) })
         } catch (cancel: CancellationException) { throw cancel }
         catch (_: Exception) { state.value = DocumentCatalog(unavailable = true) }
+    }
+    val catalog by lazy {
+        restore.start()
+        state.asStateFlow()
     }
 
     fun refreshBuiltIn(force: Boolean = false) = synchronized(scanLock) {

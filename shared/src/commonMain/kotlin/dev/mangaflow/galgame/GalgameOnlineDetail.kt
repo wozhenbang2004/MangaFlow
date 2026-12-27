@@ -349,9 +349,12 @@ internal fun GalOnlinePanel(
     }
     val guide = game.takeIf { it.source == GalSource.KUNGAL }
         ?: relatedEditions.firstOrNull { it.source == GalSource.KUNGAL }
-    val editionCatalog = rememberGalEditionCatalog(game, active && foreground && tab == GalDetailTab.EDITIONS, offline,
-        nextMoeEnabled = GalSource.NEXTMOE in enabledSources)
     var entity by remember(game.stageId) { mutableStateOf<String?>(null) }
+    var paneVisible by remember(visitState) { mutableStateOf(false) }
+    val acceptsDetailInput = active && foreground && entity == null && !showProfile
+    val reads = acceptsDetailInput && paneVisible
+    val editionCatalog = rememberGalEditionCatalog(game, reads && tab == GalDetailTab.EDITIONS, offline,
+        nextMoeEnabled = GalSource.NEXTMOE in enabledSources)
     val primary = target?.takeIf { mode?.playable == true }
     val configurable = target?.takeIf { mode == GalEntryMode.CONFIGURE }
     val singleFile = if (game.source == GalSource.AUTHOR && canSave)
@@ -374,7 +377,6 @@ internal fun GalOnlinePanel(
             editionCatalog.editions.isNotEmpty()) -> GalWorkAction.EDITIONS
         else -> GalWorkAction.SOURCE
     }
-    val acceptsDetailInput = active && foreground && entity == null && !showProfile
     // Keep Back and the tabs live for the discard prompt, but never leave the composition
     // through a launch, an editor or a linked work while its record is being changed.
     fun recordSettled() = !record.saving && !record.changed && !leaving && pendingTab == null
@@ -416,6 +418,7 @@ internal fun GalOnlinePanel(
 
     CompositionLocalProvider(
         LocalMotionKeyboardFocus provides true,
+        LocalGalDetailReads provides reads,
         LocalGalProfileLinkHandler provides { url ->
             if (!recordSettled()) {
                 // Consume the link too: returning false would fall through to the web viewer.
@@ -430,6 +433,7 @@ internal fun GalOnlinePanel(
         GalWorkDetailLayout(game, picture, initial.stageId, initialTab, tab, ::selectTab, ::dismissDetail,
             active && entity == null, detailLoading, state, modifier,
             profileVisible = showProfile && active, onProfile = ::openProfile, stageActivity = activity,
+            onPaneVisible = { paneVisible = it },
             primaryLabel = actionLabel(primaryAction, tab == GalDetailTab.EDITIONS),
             profileSheet = { art ->
                 GalProfileDataSheet(game, summary, synopsis, { description = it }, art, picture, onDismiss = { showProfile = false })
@@ -609,9 +613,9 @@ internal fun GalOnlinePanel(
                             color = MaterialTheme.colorScheme.onSurfaceVariant)
                         key(game.stageId) {
                             GalVersionList(game, library, visitState, checks, recordsById, account,
-                                visible = canOpenWork, offline = offline, catalogIssue = editionCatalog.connectionIssue,
+                                visible = paneVisible && canOpenWork, offline = offline, catalogIssue = editionCatalog.connectionIssue,
                                 ownsPage = { ownsWork() && currentActive && tabName == GalDetailTab.EDITIONS.name &&
-                                    entity == null && !showProfile && recordSettled() },
+                                    paneVisible && entity == null && !showProfile && recordSettled() },
                                 canBind = canWrite && canOpenWork && !needsChoice, canInstall = canSave && canOpenWork,
                                 onDownload = { if (ownsWork() && currentActive) onDownload(game, it) },
                                 onPrepare = { downloadKey, password, destination ->
@@ -638,8 +642,8 @@ internal fun GalOnlinePanel(
                     }
                     GalPatchControls(game.title, enabledSources, game.vndbId, game.aliases, game.bangumiId,
                         game.pageUrl.takeIf { game.source == GalSource.TWO_D_FAN }, guide?.pageUrl)
-                    if (game.source == GalSource.TOUCHGAL) GalTouchGalPatchVersions(game, account, acceptsDetailInput, offline) {
-                        ownsWork() && currentActive
+                    if (game.source == GalSource.TOUCHGAL) GalTouchGalPatchVersions(game, account, reads, offline) {
+                        ownsWork() && currentActive && paneVisible && entity == null && !showProfile
                     }
                 }
                 GalDetailTab.PEOPLE -> GalProfilePeople(game)
@@ -674,7 +678,7 @@ internal fun GalOnlinePanel(
                     else GalWalkthroughControls(guide.source, guide.pageUrl)
                 }
                 GalDetailTab.SOURCES -> {
-                    GalSourceChoices(anchor, game, prelinked, enabledSources, acceptsDetailInput, offline, visitState, account) { selected, confirmed ->
+                    GalSourceChoices(anchor, game, prelinked, enabledSources, reads, offline, visitState, account) { selected, confirmed ->
                         if (tabName == GalDetailTab.SOURCES.name && currentAction() && recordSettled() && selected.source in currentSources &&
                             selected.validWorkPage() && (selected.source != GalSource.TOUCHGAL || touchGalAccessCurrent(account))) {
                             val previous = visitState.details[selected.stageId]
@@ -705,12 +709,14 @@ internal fun GalOnlinePanel(
         if (next != null) selectTab(next) else onDismiss()
     })
     entity?.let { destination ->
-        GalKungalEntityPage(destination, onWork = { work ->
-            if (active && entity == destination && recordSettled()) {
-                entity = null
-                onRelatedWork(work)
-            }
-        }, onDismiss = { entity = null })
+        CompositionLocalProvider(LocalGalDetailReads provides (active && foreground)) {
+            GalKungalEntityPage(destination, onWork = { work ->
+                if (active && entity == destination && recordSettled()) {
+                    entity = null
+                    onRelatedWork(work)
+                }
+            }, onDismiss = { entity = null })
+        }
     }
 }
 

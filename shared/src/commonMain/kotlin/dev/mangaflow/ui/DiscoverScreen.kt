@@ -432,8 +432,7 @@ fun DiscoverScreen(
             if (adultProfile) null else DesktopMenuAction("各站评分", icon = Icons.Outlined.StarOutline) { ratingsManga = manga },
         )
     }
-    CompositionLocalProvider(LocalMetricSourceFan provides sourceFan,
-        LocalBrowseWarmupEnabled provides (unobscured && !adultProfile)) {
+    CompositionLocalProvider(LocalMetricSourceFan provides sourceFan) {
     Box(Modifier.fillMaxSize().mangaHazeSource(searchBackdrop)
         .background(if (backgroundInParent) Color.Transparent else MaterialTheme.colorScheme.background)
         .motionInputGate(active && !searchExpanded)) {
@@ -460,26 +459,29 @@ fun DiscoverScreen(
             })
             // Header clearance travels with the list; neither source controls nor
             // the outgoing ranking's last offset constrain the scroll viewport.
-            DiscoveryPane(pane, positions, repository,
-                featuredIds = featuredIds,
-                favorites = favorites,
-                history = history, onContinue = onContinue, onChapterHistory = onChapterHistory, isFavorite = isFavorite,
-                columns = (if (pane.mode == DiscoveryMode.LATEST) updateColumns else discoverColumns).let {
-                    if (platformKind == PlatformKind.DESKTOP) it.coerceIn(0, 8) else it.coerceIn(1, 4)
-                },
-                onColumnsChange = if (pane.mode == DiscoveryMode.LATEST) onUpdateColumnsChange else onDiscoverColumnsChange,
-                backdrop = searchBackdrop,
-                active = unobscured && selectedPane,
-                canAutoAdvance = canAutoAdvance,
-                onRefresh = onRefresh, onRetry = onRetry, onMore = onMore, onOpen = onOpen,
-                prepareNextPage = prepareNextPage, onReconnect = onReconnect,
-                onManageSources = onManageSources, onExplore = onExplore,
-                sourceHeader = sourceHeader, onRetrySourceFilters = onRetrySourceFilters.takeIf { selectedPane },
-                adultProfile = adultProfile,
-                onManage = { actionsManga = it }, onRatings = { ratingsManga = it },
-                desktopActions = desktopActions,
-                onArtworkVisibility = { shown -> if (selectedPane) reportArtwork(shown) },
-                topPadding = if (selectedPane) contentTopPadding else exitTopPadding)
+            val visible = unobscured && selectedPane && !adultProfile
+            CompositionLocalProvider(LocalMangaMetricsVisible provides visible, LocalBrowseWarmupEnabled provides visible) {
+                DiscoveryPane(pane, positions, repository,
+                    featuredIds = featuredIds,
+                    favorites = favorites,
+                    history = history, onContinue = onContinue, onChapterHistory = onChapterHistory, isFavorite = isFavorite,
+                    columns = (if (pane.mode == DiscoveryMode.LATEST) updateColumns else discoverColumns).let {
+                        if (platformKind == PlatformKind.DESKTOP) it.coerceIn(0, 8) else it.coerceIn(1, 4)
+                    },
+                    onColumnsChange = if (pane.mode == DiscoveryMode.LATEST) onUpdateColumnsChange else onDiscoverColumnsChange,
+                    backdrop = searchBackdrop,
+                    active = unobscured && selectedPane,
+                    canAutoAdvance = canAutoAdvance,
+                    onRefresh = onRefresh, onRetry = onRetry, onMore = onMore, onOpen = onOpen,
+                    prepareNextPage = prepareNextPage, onReconnect = onReconnect,
+                    onManageSources = onManageSources, onExplore = onExplore,
+                    sourceHeader = sourceHeader, onRetrySourceFilters = onRetrySourceFilters.takeIf { selectedPane },
+                    adultProfile = adultProfile,
+                    onManage = { actionsManga = it }, onRatings = { ratingsManga = it },
+                    desktopActions = desktopActions,
+                    onArtworkVisibility = { shown -> if (selectedPane) reportArtwork(shown) },
+                    topPadding = if (selectedPane) contentTopPadding else exitTopPadding)
+            }
         }
     }
     }
@@ -818,7 +820,8 @@ internal fun DiscoverySearchResults(
             else !retainedResults.lastScrolledBackward && (retainedResults.lastScrolledForward || !retainedResults.canScrollForward) &&
                 info.nearBrowsePage(searchTail) { it == "search-result" }
         }, onMore = onMore)
-    CompositionLocalProvider(LocalBrowseWarmupEnabled provides (contentActive && !adultProfile)) {
+    CompositionLocalProvider(LocalBrowseWarmupEnabled provides (contentActive && !adultProfile),
+        LocalMangaMetricsVisible provides (contentActive && !adultProfile)) {
     BoxWithConstraints(Modifier.fillMaxWidth().heightIn(max = maxHeight)) {
         val desktopPair = desktopMainContent && !adultProfile &&
             mediaSearchFitsTwoColumns(maxWidth, this.maxHeight, fontScale)

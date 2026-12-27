@@ -18,6 +18,7 @@
 | HANDOFF-10 · 进度冲突 | 设备与待确认两项各自保留列表位置，切回时还原筛选和展开项，清除尚未提交的选择。阅读或播放中收到新位置，按作品、版本和章节核对。确认时记录再次改变就展示新差异。 | 分开核对漫画本话与续读、番剧集与秒数、小说卷章与段落。游戏存档由游戏区单独核对。 |
 | BACKUP-11 · 替换备份 | 同名覆盖先对照。比较远端文件和这次选择的本机快照，明示将移除的部分，隐藏受限分区数量。仅替换已核对的远端版本，上传后按原连接读回。 | 预览期间变更连接、云端文件或线路会阻止覆盖。服务器需支持强 ETag 和条件写入。结果未核实时回到远端预览，不自动重发。 |
 | DETAIL-12 · 作品详情 | 四区的续读、续播和版本定位只在有明确目的地时出现，已知进度画在媒介图标外圈。目录导航预留文字和计数位置，只有一个章节栏目时取消选中线。资料页的复制与关闭保持原位，滚动后点标题回顶。 | 窄窗、大字号、晚到的评论数不应遮挡或挤走工具。长简介分段时保持内容顺序。核对查看版本、安装、配置与启动分别到达对应页面。 |
+| SPEED-13 · 切区绘制 | 设备资源页仅在本次进程内保留最近 20 个耗时，从四区入口接受选择到目标页面首次绘制结束。排除受限区、同区、取消和退到后台的切换。 | 首次进入与重复进入共同统计，绘制结束不等于屏幕已呈现或内容到齐。读数可供排查，不能据此断言缓存切换已达到 100 毫秒。 |
 
 依据为[审美库第 58 版](https://uiux-library-visual-catalog.k01075888660.chatgpt.site/)的 [tabsweep](https://uiux-library-visual-catalog.k01075888660.chatgpt.site/ai/interactions/?case=tabsweep)、[窄屏适配](https://uiux-library-visual-catalog.k01075888660.chatgpt.site/ai/guides/small-width.json)和[源码清单](https://uiux-library-visual-catalog.k01075888660.chatgpt.site/ai/sources.json)中的 `tabs-jelly-approved.html`、`tabs-jelly-drag.html`、`use-liquid.ts`。果冻预览的历史认可仅覆盖原示例。这里沿用已采用的 Ovio 81a1bcb 与项目的 Motion、Haze 实现。当前证据为源代码对照，Android 和 Windows 真机观感与操作待用户验收。
 

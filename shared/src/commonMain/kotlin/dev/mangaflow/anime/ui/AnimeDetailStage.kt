@@ -185,7 +185,8 @@ internal fun rememberAnimeDetailArt(
         }
     }
     val session = remember(subject.id, choices.firstOrNull()) { AnimeCoverSession() }
-    val cover = session.current(choices)
+    val visible = LocalAnimeWindowStarted.current
+    val cover = if (visible) session.current(choices) else null
     val revision = session.revision
     val context = LocalMangaContext.current
     val density = LocalDensity.current
@@ -206,7 +207,7 @@ internal fun rememberAnimeDetailArt(
         LaunchedEffect(session, cover, revision) { session.reject(cover, revision) }
     val hue = rememberAnimePosterTint(cover?.url.orEmpty(), cover?.sourceId, image)
     // Keep the same measured slot when a slow request ends in a fallback.
-    val failed = choices.isNotEmpty() && cover == null
+    val failed = visible && choices.isNotEmpty() && cover == null
     return remember(session, painter, image, failed, hue) {
         AnimeDetailArt(painter, image, choices.isNotEmpty(), hue, if (failed) session::retry else null)
     }

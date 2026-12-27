@@ -41,6 +41,7 @@ import dev.mangaflow.ui.platform.NativeSourceWebsiteLogin
 import dev.mangaflow.ui.platform.ReviewedSourceWebsite
 import dev.mangaflow.ui.platform.wenkuWebsiteLoginSupported
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 
 // A route string is not a browser identity. Even a retry on the same route
@@ -138,7 +139,8 @@ private fun WenkuLoginPanel(
 
 @Composable
 internal fun NovelWenkuShelfSheet(
-    accounts: NovelWebsiteAccounts, owner: WenkuOwner?, onOpen: (NovelBook) -> Unit, onDismiss: () -> Unit,
+    accounts: NovelWebsiteAccounts, owner: WenkuOwner?, active: Boolean,
+    onOpen: (NovelBook) -> Unit, onDismiss: () -> Unit,
 ) {
     val state by accounts.wenku8State.collectAsState()
     val routes by DownloadRoutingStore.get(LocalMangaContext.current).state.collectAsState()
@@ -146,6 +148,7 @@ internal fun NovelWenkuShelfSheet(
     var retired by remember(owner) { mutableStateOf(false) }
     val valid = matches && !retired
     var retry by remember(owner) { mutableIntStateOf(0) }
+    var completed by remember(owner) { mutableIntStateOf(-1) }
     var busy by remember(owner) { mutableStateOf(true) }
     var failure by remember(owner) { mutableStateOf<WenkuIssue?>(null) }
     var retryAt by remember(owner) { mutableStateOf<Long?>(null) }
@@ -153,7 +156,7 @@ internal fun NovelWenkuShelfSheet(
     var books by remember(owner) { mutableStateOf(emptyList<NovelBook>()) }
     var fetched by remember(owner) { mutableStateOf(0L) }
     var query by remember(owner) { mutableStateOf("") }
-    LaunchedEffect(owner, valid, retry) {
+    LaunchedEffect(owner, valid, retry, active) {
         if (!valid || owner == null) {
             retired = true
             books = emptyList()
@@ -161,14 +164,19 @@ internal fun NovelWenkuShelfSheet(
             busy = false
             return@LaunchedEffect
         }
+        if (!active || completed == retry) return@LaunchedEffect
+        val request = retry
         busy = true
         failure = null
         retryAt = null
         val response = novelReadResult { accounts.wenku8Shelf(owner) }
+        ensureActive()
+        if (request != retry) return@LaunchedEffect
         if (!accounts.current(owner)) {
             retired = true
             return@LaunchedEffect
         }
+        completed = request
         response.onSuccess {
             books = it
             fetched = wallTimeMillis()
@@ -186,7 +194,7 @@ internal fun NovelWenkuShelfSheet(
     val results = if (term.isEmpty()) list else key(owner, term) { rememberLazyListState() }
     MotionBottomSheet(onDismissRequest = onDismiss, desktopWidth = 680.dp) { dismiss ->
         val accepts = LocalMotionSheetAcceptsCallbacks.current
-        fun owns() = accepts() && valid && owner != null && accounts.current(owner)
+        fun owns() = active && accepts() && valid && owner != null && accounts.current(owner)
         val refresh: () -> Unit = { if (!busy && waiting == null && owns()) { busy = true; retry++ } }
         val summary = when {
             !valid -> ""

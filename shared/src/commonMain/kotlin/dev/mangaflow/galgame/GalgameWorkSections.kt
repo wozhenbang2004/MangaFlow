@@ -38,7 +38,6 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import coil3.compose.AsyncImage
 import dev.mangaflow.anime.sources.animeMediaUrl
 import dev.mangaflow.ui.ManagementResultFilter
 import dev.mangaflow.ui.MediaCoverRetry
@@ -518,8 +517,8 @@ private fun GalProfileLink(label: String, url: String?, title: Boolean = false) 
 
 @Composable
 private fun GalProfilePortrait(url: String?, fit: Boolean) {
-    val image = sectionProfileUrl(url) ?: return
-    AsyncImage(model = image, contentDescription = null, modifier = Modifier.width(58.dp).height(if (fit) 52.dp else 74.dp)
+    val image = remember(url) { sectionProfileUrl(url) } ?: return
+    GalDetailImage(model = image, description = null, modifier = Modifier.width(58.dp).height(if (fit) 52.dp else 74.dp)
         .clip(RoundedCornerShape(9.dp)), contentScale = if (fit) ContentScale.Fit else ContentScale.Crop)
 }
 

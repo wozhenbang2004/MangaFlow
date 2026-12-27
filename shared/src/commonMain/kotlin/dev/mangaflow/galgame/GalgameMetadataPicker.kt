@@ -407,7 +407,7 @@ private fun GalMatchRow(
 }
 
 @Composable
-internal fun GalRecordPreview(model: String?, label: String, modifier: Modifier) {
+internal fun GalRecordPreview(model: String?, label: String, modifier: Modifier, active: Boolean) {
     val colors = MaterialTheme.colorScheme
     // These are independent editor fields. Never present the other field as the current URL.
     val image = remember(model) { GalCoverState(GalCoverImages(model, null), wide = false) }
@@ -416,7 +416,8 @@ internal fun GalRecordPreview(model: String?, label: String, modifier: Modifier)
             model.isNullOrBlank() -> Icon(Icons.Outlined.SportsEsports, "${label}未设置",
                 Modifier.size(21.dp), tint = colors.onSurfaceVariant)
             image.source == null -> MediaCoverRetry(title = label, onRetry = image::retry)
-            else -> GalCoverPicture(image, label, Modifier.semantics { contentDescription = label }, contentScale = ContentScale.Fit)
+            else -> GalCoverPicture(image, label, Modifier.semantics { contentDescription = label },
+                contentScale = ContentScale.Fit, active = active)
         }
     }
 }

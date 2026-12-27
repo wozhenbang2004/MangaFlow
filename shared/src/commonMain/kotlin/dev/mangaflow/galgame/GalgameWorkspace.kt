@@ -531,9 +531,7 @@ internal fun GalgameWorkspace(
     val currentRecords by rememberUpdatedState(recordsById)
     if (active && lifecycle == Lifecycle.State.RESUMED && library.loaded && !library.unreadable &&
         platformKind == PlatformKind.ANDROID) {
-        val lastRequest = remember(items) {
-            items.asSequence().filter { it.requestedRunner?.inKayo == true }.maxByOrNull(GalGame::lastRequestAt)?.id
-        }
+        val lastRequest = browseSnapshot.lookup.lastHostRequest
         suspend fun recoverHistory(ids: List<String>) {
             var failed = false
             for (id in ids.distinct()) {
@@ -670,7 +668,7 @@ internal fun GalgameWorkspace(
             return@LaunchedEffect
         }
         val id = homeGameId ?: return@LaunchedEffect
-        val game = library.items?.firstOrNull { it.id == id }
+        val game = library.currentGame(id)
         if (homeGameAddedAt != null && game?.addedAt != homeGameAddedAt)
             return@LaunchedEffect reject("这条游戏记录已变化，请返回作品中心重新选择。")
         val needsAccount = game?.onlineSource == GalSource.TOUCHGAL || game?.catalogReference?.source == GalSource.TOUCHGAL
@@ -1116,7 +1114,7 @@ internal fun GalgameWorkspace(
         1 -> "${slow.first().title} 仍在响应"
         else -> "${slow.size} 个来源响应较慢"
     }
-    val lookup = remember(library, items) { library.DiscoveryLookup(items, recordsById) }
+    val lookup = browseSnapshot.lookup
     val currentLookup by rememberUpdatedState(lookup)
     val catalogCards = if (discover)
         rememberGalCatalogCards(groups, lookup, catalogueScope, queryText, hiddenSources, touchGalConfigured) else null
@@ -1153,7 +1151,9 @@ internal fun GalgameWorkspace(
         group?.id?.let(stageRows::get)?.takeIf { it.hasDiscoveryArt }
     } ?: initial
     val localSelection = !discover && selectedId != null && selectedId == selected?.id
-    val installationChecks = remember(context, lifecycle, active) { GalAppChecks(context) }
+    // Opening the shell drawer only gates input. It cannot change a package or grant.
+    // Drop presentation hints at real lifecycle and owner boundaries. Launch rechecks independently.
+    val installationChecks = remember(context, library, lifecycle, accountRevision) { GalAppChecks(context) }
     @Composable
     fun stageInstallation(game: GalGame): Boolean? =
         if (acceptsStageInput && lifecycle == Lifecycle.State.RESUMED) galInstallationState(game, installationChecks)
@@ -1171,7 +1171,9 @@ internal fun GalgameWorkspace(
     }
     // One bounded inspection per visible session and folder. Opening the editor reuses the
     // result, including failures, until a manual re-check or a lifecycle change.
-    val inspectedFolders = remember(library, active, lifecycle) { linkedMapOf<Pair<GalVersionSelection, String>, GalFolder?>() }
+    val inspectedFolders = remember(context, library, lifecycle, accountRevision) {
+        linkedMapOf<Pair<GalVersionSelection, String>, GalFolder?>()
+    }
     fun recordInspection(game: GalGame, uri: String, folder: GalFolder?) {
         inspectedFolders[GalVersionSelection(game) to uri] = folder
         if (inspectedFolders.size > 16) inspectedFolders.remove(inspectedFolders.keys.first())
@@ -1206,7 +1208,7 @@ internal fun GalgameWorkspace(
             androidEdition = folder.androidEdition)
         if (game.needsSaveLinkDecision(inspected)) {
             inspectionOwner?.locationIssue = "检测到运行环境变化，原设置已保留。保存修改时请核对存档关联。"
-        } else if (inspectionOwner == null || editor?.page == GalEditorPage.OVERVIEW) {
+        } else if (game != inspected && (inspectionOwner == null || editor?.page == GalEditorPage.OVERVIEW)) {
             try {
                 library.updateAndroidInspection(game, folder)
             } catch (cancelled: CancellationException) {
@@ -1298,7 +1300,7 @@ internal fun GalgameWorkspace(
                     }
                     ensureActive()
                     if (!workspaceActive || lifecycle != Lifecycle.State.RESUMED) return@launch
-                    val current = library.items.orEmpty().firstOrNull { it.id == game.id } ?: return@launch
+                    val current = library.currentGame(game.id) ?: return@launch
                     if (!current.sameSaveLink(game) || !current.sourcesAvailable(enabledSources) ||
                         touchGalSessionChanges.value !== accountRevision) return@launch
                     if (ready) play(current) else openLocalEditions(online, current)
@@ -1656,7 +1658,7 @@ internal fun GalgameWorkspace(
                         onEdit = { game -> editor = GalEditor(game) },
                         onLocal = { game ->
                             if (detailHistory.lastOrNull() === visit && editor == null && !working &&
-                                game.todayVisible(hiddenSources, touchGalConfigured) && library.items?.contains(game) == true)
+                                game.todayVisible(hiddenSources, touchGalConfigured) && library.currentGame(game.id) == game)
                                 editor = GalEditor(game, steamOnly = game.folderUri == null && game.steamId != null,
                                     page = GalEditorPage.OVERVIEW)
                         },
@@ -1737,7 +1739,7 @@ internal fun GalgameWorkspace(
             },
             onChoose = choose@{ game, expected, launch ->
                 if (!canChoose() || library.items !== items || !game.todayVisible(hiddenSources, touchGalConfigured) ||
-                    library.items?.firstOrNull { it.id == game.id } != game) return@choose
+                    library.currentGame(game.id) != game) return@choose
                 // A stale window action must never start a replacement process, even for the same edition.
                 if (launch && (page == GalShelfPage.PICKS || library.runningGame(game.id) !== expected ||
                         expected != null && expected.display == null ||
@@ -1805,10 +1807,12 @@ internal fun GalgameWorkspace(
             }
             if (!sourceAllowed(tool.provider)) {
                 GalPanel("来源已停用", dismissTool) { Text("请先在目录来源中启用${tool.provider.title}。") }
-            } else when (tool) {
-                GalDiscoveryTool.CALENDAR -> GalKungalReleaseCalendar(openWork, dismissTool, session.toolMemory)
-                GalDiscoveryTool.KUNGAL_BROWSER -> GalKungalDiscovery(openWork, dismissTool, session.toolMemory)
-                GalDiscoveryTool.NEXTMOE_RANKINGS -> GalNextMoeRankings(openWork, dismissTool, session.toolMemory)
+            } else CompositionLocalProvider(LocalGalDetailReads provides lifecycle.isAtLeast(Lifecycle.State.STARTED)) {
+                when (tool) {
+                    GalDiscoveryTool.CALENDAR -> GalKungalReleaseCalendar(openWork, dismissTool, session.toolMemory)
+                    GalDiscoveryTool.KUNGAL_BROWSER -> GalKungalDiscovery(openWork, dismissTool, session.toolMemory)
+                    GalDiscoveryTool.NEXTMOE_RANKINGS -> GalNextMoeRankings(openWork, dismissTool, session.toolMemory)
+                }
             }
         }
     }
@@ -1833,7 +1837,7 @@ internal fun GalgameWorkspace(
                     (!fromStats || accountRevision === touchGalSessionChanges.value &&
                         game.todayVisible(hiddenSources, touchGalConfigured && touchGalAccessCurrent(accountRevision))) &&
                     !downloadQueueOpen && game.id in currentDisplay && currentRecords[game.id] == game &&
-                    library.items.orEmpty().any { it == game }) {
+                    library.currentGame(game.id) == game) {
                     libraryToolsOpen = false
                     editor = GalEditor(game, steamOnly = game.folderUri == null && game.steamId != null,
                         page = GalEditorPage.OVERVIEW)
@@ -1865,7 +1869,7 @@ internal fun GalgameWorkspace(
             searches.inputs.getValue(GalView.LIBRARY).dismiss()
             val target = game ?: review.added?.firstOrNull()
             if (target != null) librarySelections[GalView.LIBRARY.name] = GalVersionSelection(target)
-            if (game != null) library.items.orEmpty().firstOrNull { it.id == game.id && it.addedAt == game.addedAt }?.let {
+            if (game != null) library.currentGame(game.id)?.takeIf { it.addedAt == game.addedAt }?.let {
                 editor = GalEditor(it, page = GalEditorPage.OVERVIEW)
             }
         }
@@ -1925,8 +1929,10 @@ internal fun GalgameWorkspace(
             }
             fun acceptsLocal() = editor?.inputs === current.inputs && workspaceActive && !working &&
                 !current.inputs.record.changed && !current.inputs.record.saving &&
-                library.items?.contains(storedGame) == true && touchGalSessionChanges.value === accountRevision
-            CompositionLocalProvider(LocalGalWebsiteOpener provides ::openWebsite) {
+                library.currentGame(storedGame.id) == storedGame && touchGalSessionChanges.value === accountRevision
+            val visible = active && gameSurface == null && website == null && launchIssue == null && !reviewSearch
+            CompositionLocalProvider(LocalGalWebsiteOpener provides ::openWebsite,
+                LocalGalDetailReads provides (visible && lifecycle.isAtLeast(Lifecycle.State.STARTED))) {
                 GalLocalOverview(storedGame, library, mode, working || library.activeSaveGame == storedGame.id,
                     current.inputs.record, current.inputs.locationIssue,
                     onlineEnabled = storedGame.sourcesAvailable(enabledSources),
@@ -1989,12 +1995,13 @@ internal fun GalgameWorkspace(
             }
         } else GalgameEditor(current, storedGame, library, items, working || current.inputs.committing,
             enabledSources = enabledSources, lookup = lookup,
-            metadataCurrent = { workspaceActive && !working && editor === current && library.items === items &&
+            metadataCurrent = { workspaceActive && !working && website == null && !runtimePanelOpen &&
+                editor === current && library.items === items &&
                 touchGalSessionChanges.value === accountRevision && !current.inputs.committing },
             metadataLocks = storedGame?.lockedMetadata.orEmpty(),
             onUseExisting = { existing, bind ->
                 if (!working && editor?.inputs === current.inputs && !current.inputs.committing &&
-                    library.items.orEmpty().any { it == existing } && !existing.hidden) {
+                    library.currentGame(existing.id) == existing && !existing.hidden) {
                     if (bind) current.folder?.let { editor = GalEditor(existing).withLocation(it).copy(executable = current.executable) }
                     else showOverview(existing)
                 }
@@ -2081,7 +2088,7 @@ internal fun GalgameWorkspace(
                                 if (draft.page == GalEditorPage.EDIT_FROM_OVERVIEW ||
                                     visit == null && !downloadQueueOpen && (!stored || draft.explicitInspection ||
                                         existing?.folderUri != game.folderUri || existing?.executable != game.executable)) {
-                                    showOverview(library.items.orEmpty().firstOrNull { it.id == game.id } ?: game)
+                                    showOverview(library.currentGame(game.id) ?: game)
                                 } else editor = null
                             }
                         } catch (cancelled: CancellationException) {
@@ -2131,14 +2138,14 @@ internal fun GalgameWorkspace(
     if (runtimePanelOpen) GalPanel(runtimeEntry?.let { "管理《${it.title}》的运行器" } ?: "安卓运行工具",
         { runtimePanelOpen = false; runtimeEntry = null }) {
         val preview = runtimeEntry
-        val target = preview?.let { row -> library.items?.firstOrNull {
-            it.id == row.id && it.addedAt == row.addedAt && it.sameLaunchSettings(row) && it.sameSaveLink(row) &&
+        val target = preview?.let { row -> library.currentGame(row.id)?.takeIf {
+            it.addedAt == row.addedAt && it.sameLaunchSettings(row) && it.sameSaveLink(row) &&
                 !it.needsRunnerSetup() && editor?.hasChanges(it) == false
         } }
         GalRuntimeManagement(context, preview, preview?.let(::resolveGalRunner), library, ::notify,
             onPlayReady = target?.let { stored -> { prepare: Boolean ->
                 if (runtimePanelOpen && runtimeEntry === preview && !working && workspaceActive &&
-                    library.items?.contains(stored) == true && editor?.hasChanges(stored) == false) {
+                    library.currentGame(stored.id) == stored && editor?.hasChanges(stored) == false) {
                     runtimePanelOpen = false
                     runtimeEntry = null
                     play(stored, prepareEngineCore = prepare)
@@ -2241,14 +2248,14 @@ internal fun GalgameWorkspace(
                         nextDetailSerial++, returnToDownloads = true)
                 },
                 onPlay = { game ->
-                    if (ownsQueue() && !game.hidden && game.sourcesAvailable(enabledSources) && library.items?.contains(game) == true) {
+                    if (ownsQueue() && !game.hidden && game.sourcesAvailable(enabledSources) && library.currentGame(game.id) == game) {
                         dismissDownloads()
                         openLocalOrDetail(game, launch = true)
                     }
                 },
                 onEdit = { game ->
                     if (ownsQueue() && !game.hidden && game.sourcesAvailable(enabledSources) &&
-                        library.items?.contains(game) == true) editor = GalEditor(game)
+                        library.currentGame(game.id) == game) editor = GalEditor(game)
                 },
                 onRetry = retry@{ owner, asset ->
                     if (!ownsQueue() || !sourceAllowed(owner.source) || galOffline(context)) return@retry
@@ -2436,9 +2443,10 @@ private fun GalgameEditor(
             Text("封面与原画", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
             if (!editingUrls) MotionTextButton(onClick = { editingUrls = true }) { Text("通过网址换图") }
         }
+        val reads = metadataCurrent() && galInForeground()
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            GalRecordPreview(draft.cover, "当前封面", Modifier.weight(.31f).height(112.dp))
-            GalRecordPreview(draft.artwork, "当前横版原画", Modifier.weight(.69f).height(112.dp))
+            GalRecordPreview(draft.cover, "当前封面", Modifier.weight(.31f).height(112.dp), reads)
+            GalRecordPreview(draft.artwork, "当前横版原画", Modifier.weight(.69f).height(112.dp), reads)
         }
         if (editingUrls) {
             MangaFormField(coverUrl, { coverUrl = it.take(2048); urlError = false }, enabled = !busy, label = { Text("封面图片网址") },
@@ -2484,7 +2492,7 @@ private fun GalgameEditor(
         }
         MangaFormField(draft.synopsis, { onChange(draft.copy(synopsis = it.take(6000))) },
             enabled = !busy, label = { Text("简介") }, maxLines = 4, modifier = Modifier.fillMaxWidth())
-        CompositionLocalProvider(LocalGalWebsiteOpener provides openWebsite) {
+        CompositionLocalProvider(LocalGalWebsiteOpener provides openWebsite, LocalGalDetailReads provides reads) {
             GalMetadataPicker(draft, enabledSources, lookup, { !editConflict && metadataCurrent() }) { match, replace ->
                 val reference = GalCatalogReference(match.source, match.pageUrl)
                 // Preserve download sources. A conflicting metadata-only origin must not
