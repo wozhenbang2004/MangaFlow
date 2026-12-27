@@ -104,7 +104,7 @@ private fun localPicks(
         }
     }
     recent.forEachIndexed { i, row -> add(row, true, if (i < 6) 3 else 2) }
-    saved.forEach { row -> add(row, false, if (it.pinned) 2 else 1) }
+    saved.forEach { row -> add(row, false, if (row.pinned) 2 else 1) }
     if (used.isEmpty()) return Picks(message = when (basis) {
         AnimePickBasis.SAVED -> "加入追番后，可按收藏的题材挑选"
         AnimePickBasis.RECENT -> "还没有可参考的观看记录"

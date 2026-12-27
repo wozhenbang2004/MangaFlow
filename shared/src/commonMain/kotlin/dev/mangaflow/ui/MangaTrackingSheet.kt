@@ -42,6 +42,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.mangaflow.data.Chapter
 import dev.mangaflow.data.Manga
 import dev.mangaflow.tracking.*
@@ -82,13 +83,15 @@ internal fun MangaTrackingSheet(
     val desktop = platformKind == PlatformKind.DESKTOP
     val colors = MaterialTheme.colorScheme
     val uri = LocalUriHandler.current
+    val observed by controller.repository.access.collectAsStateWithLifecycle()
     val queues = remember(state.accounts, state.pending) { MangaTrackingProvider.entries.map { TrackingQueue(state, it) } }
     var providerIndex by remember(state.ready) {
         val linked = state.bindings.firstOrNull { binding ->
             binding.mangaId == state.manga?.id && binding.ownerId == state.accounts[binding.provider]?.ownerId
         }?.provider
         val affected = if (state.manga == null) {
-            queues.firstOrNull { it.attention } ?: queues.firstOrNull { it.current.isNotEmpty() }
+            queues.firstOrNull { observed[it.provider]?.needsAttention == true }
+                ?: queues.firstOrNull { it.attention } ?: queues.firstOrNull { it.current.isNotEmpty() }
                 ?: queues.firstOrNull { it.retained > 0 }
         } else null
         val initial = linked ?: affected?.provider ?: MangaTrackingProvider.entries.firstOrNull { it in state.accounts }
@@ -96,6 +99,8 @@ internal fun MangaTrackingSheet(
     }
     val provider = MangaTrackingProvider.entries[providerIndex]
     val account = state.accounts[provider]
+    val access = observed[provider] ?: TrackingAccess.SAVED
+    val needsAuthorization = account != null && access.needsAttention
     val work = state.manga
     val bound = state.bindings.firstOrNull {
         it.provider == provider && it.ownerId == account?.ownerId && it.mangaId == work?.id
@@ -106,9 +111,10 @@ internal fun MangaTrackingSheet(
     val pending = if (work == null) queue.current else queue.current.filter { it.bindingKey == bound?.key }
     val busy = state.busy || state.syncing
     val enabled = visible && state.ready && !busy
-    var token by remember(provider, account?.ownerId) { mutableStateOf("") }
-    var showCredential by remember(provider, account?.ownerId) { mutableStateOf(false) }
-    var manualCredential by remember(provider, account?.ownerId) { mutableStateOf(false) }
+    var token by remember(provider, account) { mutableStateOf("") }
+    var showCredential by remember(provider, account, needsAuthorization) { mutableStateOf(needsAuthorization) }
+    var manualCredential by remember(provider, account) { mutableStateOf(false) }
+    var confirmDisconnect by remember(provider, account, work?.id, enabled) { mutableStateOf(false) }
     var authorization by remember { mutableStateOf<MangaTrackingAuthorization?>(null) }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     var showSearch by remember(provider, account?.ownerId, work?.id) { mutableStateOf(false) }
@@ -118,7 +124,7 @@ internal fun MangaTrackingSheet(
         mutableStateOf<MangaTrackingNumbering?>(null)
     }
     var inspectedId by remember(provider, account?.ownerId, work?.id) { mutableStateOf(preview?.subject?.id) }
-    val inspectVersion = desktop && work != null && preview != null && inspectedId == preview.subject.id
+    val inspectVersion = desktop && !needsAuthorization && work != null && preview != null && inspectedId == preview.subject.id
     fun inspect(id: String) {
         if (!enabled) return
         inspectedId = id
@@ -152,8 +158,10 @@ internal fun MangaTrackingSheet(
     DisposableEffect(authorization?.id, lifecycle) {
         val owned = authorization
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_STOP && owned != null && authorization?.id == owned.id) {
-                cancelWebsite(owned.id)
+            if (event == Lifecycle.Event.ON_STOP) {
+                token = ""
+                confirmDisconnect = false
+                if (owned != null && authorization?.id == owned.id) cancelWebsite(owned.id)
             }
         }
         lifecycle.addObserver(observer)
@@ -228,12 +236,12 @@ internal fun MangaTrackingSheet(
                 val pickProvider: (Int) -> Unit = { providerIndex = it; externalError = null }
                 val providerLabels = MangaTrackingProvider.entries.map { it.label }
                 val providerTabs: @Composable () -> Unit = {
-                    if (desktop) DesktopSectionTabs(providerIndex, providerLabels, pickProvider,
-                        Modifier.widthIn(max = 360.dp).fillMaxWidth().padding(horizontal = 18.dp))
-                    else MotionTabs(providerIndex, providerLabels, onSelect = pickProvider,
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 4.dp),
-                        controlHeight = 48.dp, fullWidthIndicator = true,
-                        track = colors.onSurface.copy(alpha = .045f))
+                    CollectionTabs(providerLabels, providerIndex, pickProvider,
+                        Modifier.padding(horizontal = 18.dp).widthIn(max = 360.dp).fillMaxWidth(),
+                        descriptions = MangaTrackingProvider.entries.map { entry ->
+                            if (entry in state.accounts) entry.label + "，" +
+                                (observed[entry] ?: TrackingAccess.SAVED).label else entry.label + "，未连接"
+                        })
                 }
                 if (!short) providerTabs()
                 val browseList = key(provider, work?.id, account?.ownerId) { rememberLazyListState() }
@@ -266,16 +274,34 @@ internal fun MangaTrackingSheet(
                         TrackingHint("本机保留了 ${queue.retained} 项 ${provider.label} 记录。连接原账号后才能查看或继续同步。")
                     }
                     if (!inspectVersion && account != null) item {
-                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                                Text(account.displayName.ifBlank { account.ownerId }, style = MaterialTheme.typography.titleSmall)
-                                TrackingHint(provider.label + " · 账号 " + account.ownerId)
+                        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(account.displayName.ifBlank { account.ownerId }, style = MaterialTheme.typography.titleMedium)
+                            Text("账号 " + account.ownerId + " · " + access.label,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = if (needsAuthorization) colors.error else colors.onSurfaceVariant)
+                            if (needsAuthorization) TrackingHint("自动同步已暂停。请先核验或更新授权，本机记录会保留。")
+                            if (confirmDisconnect) {
+                                TrackingHint("断开本机的 " + provider.label + " 授权并停止自动同步？已关联条目和待确认进度会保留。")
+                                FlowRow(Modifier.fillMaxWidth()) {
+                                    MotionTextButton(onClick = { confirmDisconnect = false }) { Text("取消") }
+                                    MotionTextButton(onClick = {
+                                        confirmDisconnect = false
+                                        token = ""
+                                        controller.disconnect(account)
+                                    }, enabled = enabled) { Text("确认断开", color = colors.error) }
+                                }
+                            } else FlowRow(Modifier.fillMaxWidth()) {
+                                MotionTextButton(onClick = { controller.verifyAccount(account) },
+                                    enabled = enabled) { Text("核验身份") }
+                                MotionTextButton(onClick = {
+                                    showCredential = !showCredential
+                                    if (!showCredential) { token = ""; manualCredential = false }
+                                }, enabled = enabled) { Text(if (showCredential) "收起授权" else "更新授权") }
+                                MotionTextButton(onClick = { confirmDisconnect = true }, enabled = enabled) { Text("断开") }
                             }
-                            MotionTextButton(onClick = { showCredential = !showCredential }, enabled = enabled) { Text("更新授权") }
-                            MotionTextButton(onClick = { controller.disconnect(provider) }, enabled = enabled) { Text("断开") }
                         }
                     }
-                    if (!inspectVersion && (account == null || showCredential)) {
+                    if (!inspectVersion && !confirmDisconnect && (account == null || showCredential)) {
                         item {
                             val websiteConfigured = provider == MangaTrackingProvider.BANGUMI || state.aniListClientId.isNotBlank()
                             if (trackingWebsiteLoginSupported() && websiteConfigured) {
@@ -320,10 +346,10 @@ internal fun MangaTrackingSheet(
                             }
                         }
                     }
-                    if (account != null && work == null) item {
+                    if (!needsAuthorization && account != null && work == null) item {
                         TrackingHint("账号连接后，可在任意普通漫画的详情页打开进度同步，确认条目后对照。")
                     }
-                    if (account != null && work != null) {
+                    if (!needsAuthorization && account != null && work != null) {
                         if (!inspectVersion) item { Spacer(Modifier.height(6.dp)) }
                         if (!inspectVersion && bound != null) {
                             item {
@@ -512,7 +538,7 @@ internal fun MangaTrackingSheet(
                             }
                         }
                         item {
-                            TrackingRetry(queue, work?.id, pending.size, enabled, controller)
+                            TrackingRetry(queue, work?.id, pending.size, enabled && !needsAuthorization, controller)
                         }
                     }
                 }

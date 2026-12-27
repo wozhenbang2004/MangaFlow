@@ -99,6 +99,7 @@ internal data class GalSourceResults(
     val error: String? = null,
     val needsAuthorization: Boolean = false,
     val hint: String? = null,
+    val accessDenied: Boolean = false,
 )
 
 // Only issue a request when the adapter can search the actual submitted term. A skipped
@@ -127,7 +128,7 @@ internal fun galSourceFailure(failure: Exception): String {
         SourceException(message, retryAfterSeconds = failure.retryAfterSeconds, httpStatus = failure.httpStatus)
     } else failure
     return when {
-        failure is GalTouchGalAccessDenied -> "请检查 TouchGal 授权或更新凭据。"
+        failure is GalTouchGalAccessDenied -> failure.state.detail
         normalized is SourceException && (normalized.httpStatus != null || normalized.retryAfterSeconds > 0L) ->
             searchFailureMessage(normalized)
         "过于频繁" in message -> "请求过于频繁，请稍后重试。"
@@ -189,8 +190,12 @@ internal suspend fun browseGalSources(
     query: String,
     onResult: (GalSource, GalSourceResults) -> Unit,
 ) = coroutineScope {
+    val owner = touchGalSessionChanges.value
     sources.distinct().forEach { source ->
-        launch { onResult(source, browseGalSource(context, source, query)) }
+        launch {
+            val result = browseGalSource(context, source, query, owner = owner)
+            if (owner === touchGalSessionChanges.value) onResult(source, result)
+        }
     }
 }
 
@@ -212,7 +217,10 @@ internal suspend fun browseGalSource(
     } catch (cancelled: CancellationException) {
         throw cancelled
     } catch (failure: Exception) {
-        GalSourceResults(emptyList(), galSourceFailure(failure), needsAuthorization = failure is GalTouchGalAccessDenied)
+        val denied = failure as? GalTouchGalAccessDenied
+        GalSourceResults(emptyList(), galSourceFailure(failure),
+            needsAuthorization = denied != null && denied.state != TouchGalState.FORBIDDEN,
+            accessDenied = denied != null)
     }
 }
 

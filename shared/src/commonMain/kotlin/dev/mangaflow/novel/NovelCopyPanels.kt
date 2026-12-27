@@ -51,6 +51,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.mangaflow.account.AccountProfile
 import dev.mangaflow.account.CloudPage
 import dev.mangaflow.account.CopyAccountRepository
+import dev.mangaflow.account.CopySessionAccess
 import dev.mangaflow.data.MangaReview
 import dev.mangaflow.data.ReviewPage
 import dev.mangaflow.data.ReviewSource
@@ -85,6 +86,7 @@ internal fun NovelCopyDiscussionSheet(book: NovelBook, account: CopyAccountRepos
     val lifetime = remember(book.key, book.remoteUuid, account) { PanelLifetime() }
     val pages = remember(lifetime) { PanelPages<NovelComment>(NovelComment::id) }
     val profile by account.profile.collectAsStateWithLifecycle()
+    val access by account.access.collectAsStateWithLifecycle()
     val observedVersion = account.sessionVersion
     var composer by remember(lifetime) { mutableStateOf<CommentComposer?>(null) }
     var draft by remember(lifetime) { mutableStateOf("") }
@@ -117,6 +119,10 @@ internal fun NovelCopyDiscussionSheet(book: NovelBook, account: CopyAccountRepos
 
     fun edit(reply: NovelComment?) {
         if (!lifetime.isOpen() || posting) return
+        if (account.access.value == CopySessionAccess.REJECTED) {
+            feedback = CopySessionAccess.REJECTED.detail
+            return
+        }
         val user = account.profile.value ?: return
         val owner = PanelAccount(user.username, account.sessionVersion)
         if (!owner.isCurrent(account)) return
@@ -137,6 +143,10 @@ internal fun NovelCopyDiscussionSheet(book: NovelBook, account: CopyAccountRepos
             feedback = "拷贝账号已切换，请重新编辑。"
             return
         }
+        if (account.access.value == CopySessionAccess.REJECTED) {
+            postError = CopySessionAccess.REJECTED.detail
+            return
+        }
         posting = true
         feedback = null
         postError = null
@@ -145,6 +155,7 @@ internal fun NovelCopyDiscussionSheet(book: NovelBook, account: CopyAccountRepos
                 account.postNovelComment(book.remoteUuid, text, editor.reply?.id) {
                     currentCoroutineContext().ensureActive()
                     if (!lifetime.isOpen() || !editor.owner.isCurrent(account)) throw CancellationException()
+                    check(account.access.value != CopySessionAccess.REJECTED)
                 }
                 currentCoroutineContext().ensureActive()
                 if (!lifetime.isOpen() || !editor.owner.isCurrent(account) || composer != editor) return@launch
@@ -159,7 +170,8 @@ internal fun NovelCopyDiscussionSheet(book: NovelBook, account: CopyAccountRepos
                 throw cancel
             } catch (failure: Exception) {
                 if (lifetime.isOpen() && editor.owner.isCurrent(account) && composer == editor)
-                    postError = failure.novelMessage("发表失败，请核对来源状态。")
+                    postError = account.access.value.takeIf { it.needsAttention }?.detail
+                        ?: failure.novelMessage("发表失败，请核对来源状态。")
             } finally {
                 if (lifetime.isOpen()) posting = false
             }
@@ -180,7 +192,9 @@ internal fun NovelCopyDiscussionSheet(book: NovelBook, account: CopyAccountRepos
             .padding(horizontal = if (desktop) 22.dp else 16.dp)) {
             NovelPanelHeading("小说评论", book.title, pages.busy, { load(refresh = true) }) { stop(); dismiss() }
             val editor: @Composable () -> Unit = {
-                CopyDiscussionComposer(profile, composer, draft, posting, feedback, postError,
+                val rejected = access == CopySessionAccess.REJECTED
+                CopyDiscussionComposer(profile, composer, draft, posting, rejected,
+                    if (rejected) access.detail else feedback, if (rejected) null else postError,
                     onEdit = { edit(null) }, onChange = { draft = it }, onSend = ::send,
                     onCancel = { composer = null; draft = ""; postError = null })
             }
@@ -207,7 +221,7 @@ internal fun NovelCopyDiscussionSheet(book: NovelBook, account: CopyAccountRepos
                             copyReplyIdIsValid = ::isCopyNovelCommentId,
                         )
                     }
-                    if (profile != null)
+                    if (profile != null && access != CopySessionAccess.REJECTED)
                         MotionTextButton(onClick = { edit(comment) }, enabled = !posting,
                             modifier = Modifier.padding(start = if (desktop) 44.dp else 36.dp)) { Text("回复") }
                     Spacer(Modifier.height(4.dp))
@@ -226,9 +240,13 @@ internal fun NovelCopyDiscussionSheet(book: NovelBook, account: CopyAccountRepos
 }
 
 @Composable
-internal fun NovelCopyCloudSheet(account: CopyAccountRepository, onOpen: (NovelBook) -> Unit, onDismiss: () -> Unit) {
+internal fun NovelCopyCloudSheet(
+    account: CopyAccountRepository, expectedVersion: Long?, onOpen: (NovelBook) -> Unit, onDismiss: () -> Unit,
+) {
     val profile by account.profile.collectAsStateWithLifecycle()
+    val access by account.access.collectAsStateWithLifecycle()
     val owner = profile?.let { PanelAccount(it.username, account.sessionVersion) }
+        ?.takeIf { it.version == expectedVersion && it.isCurrent(account) && access != CopySessionAccess.REJECTED }
     val scope = rememberCoroutineScope()
     val lifetime = remember(account, owner) { PanelLifetime() }
     val shelf = remember(lifetime) { PanelPages<CopyNovelCloudEntry> { it.book.key } }
@@ -248,7 +266,8 @@ internal fun NovelCopyCloudSheet(account: CopyAccountRepository, onOpen: (NovelB
     }
     val shelfPosition = key(lifetime, CloudTab.SHELF) { rememberLazyListState() }
     val historyPosition = key(lifetime, CloudTab.HISTORY) { rememberLazyListState() }
-    fun current(): Boolean = lifetime.isOpen() && owner?.isCurrent(account) == true
+    fun current(): Boolean = lifetime.isOpen() && owner?.isCurrent(account) == true &&
+        account.access.value != CopySessionAccess.REJECTED
     fun load(refresh: Boolean = false) {
         if (!current()) return
         val target = tab
@@ -269,10 +288,14 @@ internal fun NovelCopyCloudSheet(account: CopyAccountRepository, onOpen: (NovelB
     }, desktopWidth = 736.dp) { dismiss ->
         val desktop = platformKind == PlatformKind.DESKTOP
         Column(Modifier.fillMaxWidth().fillMaxHeight(.83f).imePadding().padding(horizontal = if (desktop) 22.dp else 16.dp)) {
-            NovelPanelHeading("拷贝云书架", profile?.displayName().orEmpty(), pages.busy,
+            NovelPanelHeading("拷贝云书架", profile?.takeIf { owner != null }?.displayName().orEmpty(), pages.busy,
                 if (owner != null) ({ load(refresh = true) }) else null, dismiss)
             if (owner == null) {
-                CopyPanelHint("请先在拷贝账号中登录。")
+                CopyPanelHint(when {
+                    access == CopySessionAccess.REJECTED -> access.detail
+                    profile == null -> "请先在拷贝账号中登录。"
+                    else -> "拷贝登录已变化，请返回后重新打开云书架。"
+                })
             } else {
                 MotionTabs(tab.ordinal, CloudTab.entries.map(CloudTab::label), onSelect = { tab = CloudTab.entries[it] },
                     modifier = Modifier.widthIn(max = 320.dp).fillMaxWidth().align(Alignment.CenterHorizontally),
@@ -307,7 +330,7 @@ internal fun NovelCopyCloudSheet(account: CopyAccountRepository, onOpen: (NovelB
 }
 
 @Composable
-private fun CopyDiscussionComposer(account: AccountProfile?, composer: CommentComposer?, text: String, posting: Boolean,
+private fun CopyDiscussionComposer(account: AccountProfile?, composer: CommentComposer?, text: String, posting: Boolean, rejected: Boolean,
     feedback: String?, error: String?, onEdit: () -> Unit, onChange: (String) -> Unit, onSend: () -> Unit, onCancel: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     Column(Modifier.fillMaxWidth().padding(vertical = 6.dp)
@@ -322,7 +345,7 @@ private fun CopyDiscussionComposer(account: AccountProfile?, composer: CommentCo
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text(account.displayName(), Modifier.weight(1f), color = colors.onSurfaceVariant,
                     maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelMedium)
-                MotionTextButton(onClick = onEdit, enabled = !posting) { Text("写评论") }
+                MotionTextButton(onClick = onEdit, enabled = !posting && !rejected) { Text("写评论") }
             }
         } else {
             val count = copyNovelCommentLength(text)
@@ -347,7 +370,7 @@ private fun CopyDiscussionComposer(account: AccountProfile?, composer: CommentCo
                 Text("$count / 200", Modifier.weight(1f), color = if (count > 200) colors.error else colors.onSurfaceVariant,
                     style = MaterialTheme.typography.labelSmall)
                 MotionTextButton(onClick = onCancel, enabled = !posting) { Text("取消") }
-                MotionButton(onClick = onSend, enabled = !posting && count in 3..200) {
+                MotionButton(onClick = onSend, enabled = !posting && !rejected && count in 3..200) {
                     Text(if (posting) "发表中…" else if (reply == null) "发表" else "回复")
                 }
             }
@@ -413,7 +436,7 @@ private fun AccountProfile.displayName(): String =
 private data class CommentComposer(val owner: PanelAccount, val displayName: String, val reply: NovelComment?)
 private data class PanelAccount(val username: String, val version: Long) {
     fun isCurrent(account: CopyAccountRepository): Boolean =
-        account.sessionVersion == version && account.profile.value?.username == username
+        account.ownsShelfDisplaySession(username, version)
 }
 
 private enum class CloudTab(val label: String) { SHELF("云收藏"), HISTORY("云历史") }

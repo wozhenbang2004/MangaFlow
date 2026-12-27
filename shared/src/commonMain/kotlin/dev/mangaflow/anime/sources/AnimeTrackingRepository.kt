@@ -71,36 +71,47 @@ class AnimeTrackingRepository(context: PlatformContext) {
     suspend fun connect(
         providerId: String,
         token: String,
+        expected: AnimeTrackingAccount?,
+        allowSwitch: Boolean,
         commitGuard: ((() -> AnimeTrackingAccount) -> AnimeTrackingAccount) = { commit -> commit() },
     ): AnimeTrackingAccount {
         requireProvider(providerId)
         val clean = token.trim().removePrefix("Bearer ").trim()
         require(clean.length in 1..16_384 && clean.none { it.isWhitespace() || it.code < 0x20 }) { "请输入完整的访问令牌。" }
-        val generation = synchronized(lock) { generations[providerId] ?: 0L }
+        val generation = withContext(Dispatchers.IO) { synchronized(lock) {
+            if (loadCredential(providerId)?.account != expected) throw changedAccount()
+            generations[providerId] ?: 0L
+        } }
         val http = AnimeHttp(providerId)
         val verified = try { identify(http, clean) } finally { http.close() }
+        if (!allowSwitch && expected != null && expected.ownerId != verified.account.ownerId)
+            throw AnimeTrackingConflictException(AnimeTrackingFailure.ACCOUNT_CHANGED,
+                "登录的是另一个账号，原授权未替换。换号请先选择「切换账号」。")
         return withContext(Dispatchers.IO) { synchronized(lock) {
             if ((generations[providerId] ?: 0L) != generation)
                 throw changedAccount()
             commitGuard {
                 val next = generation + 1
+                val account = verified.account.copy(session = next)
                 val record = JSONObject().put("token", clean).put("ownerId", verified.account.ownerId)
                     .put("displayName", verified.account.displayName)
                 // The token and its verified owner are one atomic platform-secret value.
                 writeSecret(context, secretKey(providerId), record.toString())
                 active.remove(providerId)?.toList()?.forEach(AnimeHttp::close)
-                credentials[providerId] = Credential(verified.account, clean, next)
+                credentials[providerId] = Credential(account, clean, next)
                 generations[providerId] = next
                 loaded += providerId
                 credentialProblems.remove(providerId)
-                verified.account
+                account
             }
         } }
     }
 
-    fun disconnect(providerId: String) {
+    fun disconnect(expected: AnimeTrackingAccount) {
+        val providerId = expected.providerId
         synchronized(lock) {
             requireProvider(providerId)
+            if (credentials[providerId]?.account != expected) throw changedAccount()
             deleteSecret(context, secretKey(providerId))
             generations[providerId] = (generations[providerId] ?: 0L) + 1
             credentials.remove(providerId)
@@ -110,9 +121,26 @@ class AnimeTrackingRepository(context: PlatformContext) {
         }
     }
 
-    suspend fun read(providerId: String, remoteSubjectId: String): AnimeTrackingSnapshot {
+    internal fun matches(account: AnimeTrackingAccount): Boolean = synchronized(lock) {
+        credentials[account.providerId]?.account == account
+    }
+
+    /** Explicit identity check only. A transient failure cannot alter the stored token or its owner. */
+    internal suspend fun checkIdentity(expected: AnimeTrackingAccount) {
+        val credential = withContext(Dispatchers.IO) { credential(expected.providerId) }
+        if (credential.account != expected) throw changedAccount()
+        val http = open(credential)
+        try {
+            val observed = identify(http, credential.token)
+            ensureCurrent(credential)
+            if (observed.account.ownerId != expected.ownerId) throw changedAccount()
+        } finally { close(credential, http) }
+    }
+
+    suspend fun read(expected: AnimeTrackingAccount, remoteSubjectId: String): AnimeTrackingSnapshot {
         val canonicalId = animeNumericId(remoteSubjectId.trim()).toString()
-        val credential = withContext(Dispatchers.IO) { credential(providerId) }
+        val credential = withContext(Dispatchers.IO) { credential(expected.providerId) }
+        if (credential.account != expected) throw changedAccount()
         val http = open(credential)
         return try {
             val state = remoteState(http, credential, canonicalId)
@@ -125,6 +153,7 @@ class AnimeTrackingRepository(context: PlatformContext) {
         expected: AnimeTrackingSnapshot,
         status: AnimeWatchStatus?,
         completedNumbers: Set<Double>,
+        currentReview: () -> Boolean,
     ): AnimeTrackingSnapshot {
         requireProvider(expected.providerId)
         animeNumericId(expected.remoteSubjectId)
@@ -134,7 +163,13 @@ class AnimeTrackingRepository(context: PlatformContext) {
             if (credential.account.ownerId != expected.ownerId) throw changedAccount()
             val http = open(credential)
             var mutationStarted = false
+            fun beforeMutation() {
+                ensureCurrent(credential)
+                check(currentReview()) { "本机进度或关联已经变化，请重新核对。" }
+                mutationStarted = true
+            }
             try {
+                check(currentReview()) { "待核对记录已变化，请重新读取。" }
                 val current = remoteState(http, credential, expected.remoteSubjectId)
                 ensureCurrent(credential)
                 if (current.snapshot.ownerId != expected.ownerId || current.snapshot.revision != expected.revision)
@@ -155,30 +190,26 @@ class AnimeTrackingRepository(context: PlatformContext) {
                     val collectionUrl = BANGUMI_API.newBuilder().addPathSegments("users/-/collections")
                         .addPathSegment(expected.remoteSubjectId).build()
                     if (current.snapshot.status == null) {
-                        ensureCurrent(credential)
-                        mutationStarted = true
+                        beforeMutation()
                         http.request(collectionUrl, AnimeSourceStage.TRACKING, "POST",
                             JSONObject().put("type", bangumiStatus(status)), credential.token)
                     }
                     // Only explicitly changed MAIN episode IDs are written. Special episodes and
                     // existing wish/dropped episode flags are not rewritten into a guessed prefix.
                     if (additions.isNotEmpty()) {
-                        ensureCurrent(credential)
-                        mutationStarted = true
+                        beforeMutation()
                         http.request(collectionUrl.newBuilder().addPathSegment("episodes").build(),
                             AnimeSourceStage.TRACKING, "PATCH",
                             JSONObject().put("episode_id", JSONArray(additions)).put("type", 2), credential.token)
                     }
                     if (removals.isNotEmpty()) {
-                        ensureCurrent(credential)
-                        mutationStarted = true
+                        beforeMutation()
                         http.request(collectionUrl.newBuilder().addPathSegment("episodes").build(),
                             AnimeSourceStage.TRACKING, "PATCH",
                             JSONObject().put("episode_id", JSONArray(removals)).put("type", 0), credential.token)
                     }
                     if (current.snapshot.status != null && status != current.snapshot.status) {
-                        ensureCurrent(credential)
-                        mutationStarted = true
+                        beforeMutation()
                         http.request(collectionUrl, AnimeSourceStage.TRACKING, "PATCH",
                             JSONObject().put("type", bangumiStatus(status)), credential.token)
                     }
@@ -193,8 +224,7 @@ class AnimeTrackingRepository(context: PlatformContext) {
                             "所选进度超过 AniList 该季的集数，请检查季度与剧集映射。")
                     val remoteStatus = if (data.rawStatus == "REPEATING" && status == AnimeWatchStatus.WATCHING)
                         "REPEATING" else anilistStatus(status)
-                    ensureCurrent(credential)
-                    mutationStarted = true
+                    beforeMutation()
                     val result = graphQl(http, credential.token,
                         """mutation (${'$'}id: Int, ${'$'}media: Int!, ${'$'}status: MediaListStatus!, ${'$'}progress: Int!) {
                             SaveMediaListEntry(id: ${'$'}id, mediaId: ${'$'}media, status: ${'$'}status, progress: ${'$'}progress) {
@@ -248,12 +278,16 @@ class AnimeTrackingRepository(context: PlatformContext) {
         val numericId = animeNumericId(subjectId)
         val subject = http.json(BANGUMI_API.newBuilder().addPathSegment("subjects").addPathSegment(subjectId).build(),
             AnimeSourceStage.TRACKING, token = credential.token)
+        if (subject.positiveInt("id") != numericId)
+            throw AnimeTrackingConflictException(AnimeTrackingFailure.REMOTE_CHANGED, "Bangumi 返回了不同的条目，请重新核对。")
         if (subject.optInt("type") != 2) throw AnimeTrackingConflictException(AnimeTrackingFailure.UNSUPPORTED_VALUE,
             "该 Bangumi 条目不是动画，请选择正确的番剧或季度。")
         val collectionResponse = http.request(BANGUMI_API.newBuilder().addPathSegment("users")
             .addPathSegment(username).addPathSegment("collections").addPathSegment(subjectId).build(),
             AnimeSourceStage.TRACKING, token = credential.token, allowNotFound = true)
         val collection = if (collectionResponse.code == 404) null else JSONObject(collectionResponse.text)
+        if (collection != null && collection.has("user_id") &&
+            collection.positiveInt("user_id")?.toString() != credential.account.ownerId) throw changedAccount()
         if (collection != null && collection.optInt("subject_id", numericId) != numericId)
             throw AnimeTrackingConflictException(AnimeTrackingFailure.REMOTE_CHANGED, "远端返回了其他番剧的收藏，已停止同步。")
         val catalog = bangumiEpisodes(http, numericId, credential.token)
@@ -287,6 +321,8 @@ class AnimeTrackingRepository(context: PlatformContext) {
                     ?: throw AnimeSourceException(BANGUMI_PROVIDER, AnimeSourceStage.TRACKING, "远端进度缺少剧集身份。")
                 if (!seen.add(id) || episode.optInt("subject_id", numericId) != numericId)
                     throw AnimeTrackingConflictException(AnimeTrackingFailure.REMOTE_CHANGED, "远端目录在读取过程中发生变化，请重新读取。")
+                if (row.optInt("type", -1) !in 0..3)
+                    throw AnimeTrackingConflictException(AnimeTrackingFailure.UNSUPPORTED_VALUE, "远端剧集状态无法识别，未将未知进度当作未看。")
                 rows += row
             }
             offset += next.size
@@ -330,11 +366,14 @@ class AnimeTrackingRepository(context: PlatformContext) {
         if (!media.has("mediaListEntry"))
             throw AnimeSourceException(ANILIST_PROVIDER, AnimeSourceStage.TRACKING, "AniList 未返回收藏状态，请重新读取。")
         val entry = media.optJSONObject("mediaListEntry")
+        if (entry == null && !media.isNull("mediaListEntry"))
+            throw AnimeSourceException(ANILIST_PROVIDER, AnimeSourceStage.TRACKING, "AniList 收藏记录格式不完整，未将其视为未收藏。")
         if (entry != null && (entry.optInt("userId").toString() != credential.account.ownerId ||
                 entry.optInt("mediaId").toString() != subjectId))
             throw changedAccount()
         val progress = entry?.optInt("progress", -1) ?: 0
-        if (progress < 0) throw AnimeSourceException(ANILIST_PROVIDER, AnimeSourceStage.TRACKING, "AniList 返回了无效进度。")
+        if (progress !in 0..100_000 || media.positiveInt("episodes")?.let { progress > it } == true)
+            throw AnimeTrackingConflictException(AnimeTrackingFailure.UNSUPPORTED_VALUE, "AniList 返回的进度超出了可核实的剧集范围。")
         val rawStatus = entry?.text("status").orEmpty()
         val status = entry?.let { anilistWatchStatus(rawStatus) }
         val completed = (1..progress).mapTo(linkedSetOf()) { it.toDouble() }
@@ -372,9 +411,21 @@ class AnimeTrackingRepository(context: PlatformContext) {
     private suspend fun graphQl(http: AnimeHttp, token: String, query: String, variables: JSONObject): JSONObject {
         val json = http.json(ANILIST_API, AnimeSourceStage.TRACKING, "POST",
             JSONObject().put("query", query).put("variables", variables), token)
-        if (json.optJSONArray("errors")?.length()?.let { it > 0 } == true)
+        val errors = json.optJSONArray("errors")
+        if (errors != null && errors.length() > 0) {
+            // Structured GraphQL errors also arrive over HTTP 200. Never echo server text.
+            val status = (0 until errors.length()).firstNotNullOfOrNull { index ->
+                val error = errors.optJSONObject(index) ?: return@firstNotNullOfOrNull null
+                val extension = error.optJSONObject("extensions")
+                when (extension?.text("code")) {
+                    "UNAUTHENTICATED" -> 401
+                    "FORBIDDEN" -> 403
+                    else -> error.optInt("status", extension?.optInt("status", 0) ?: 0).takeIf { it in 400..599 }
+                }
+            }
             throw AnimeSourceException(ANILIST_PROVIDER, AnimeSourceStage.TRACKING,
-                "AniList 未完成请求，请确认账号授权、条目 ID 和来源网络后重试。")
+                "AniList 未完成请求，请确认账号权限或条目后重试。", httpStatus = status)
+        }
         return json.requiredObject("data", ANILIST_PROVIDER, AnimeSourceStage.TRACKING)
     }
 
@@ -393,7 +444,7 @@ class AnimeTrackingRepository(context: PlatformContext) {
                     "账号凭证不完整，请重新连接。"
                 }
                 credentials[providerId] = Credential(
-                    AnimeTrackingAccount(providerId, owner, value.text("displayName")),
+                    AnimeTrackingAccount(providerId, owner, value.text("displayName"), generations[providerId] ?: 0L),
                     token, generations[providerId] ?: 0L,
                 )
             }

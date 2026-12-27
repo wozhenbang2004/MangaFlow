@@ -265,10 +265,15 @@ internal class PublicNovelWeb(
         operation: String,
         referer: String = origin.toString(),
         accept: String = "text/html,application/xhtml+xml",
+    ): String = fetch(url, operation, referer, authFor?.invoke(url), accept)
+
+    private suspend fun fetch(
+        url: HttpUrl, operation: String, referer: String, auth: NovelWebsiteRequestAuth?,
+        accept: String = "text/html,application/xhtml+xml",
     ): String {
         require(url.isHttps && url.host in allowedHosts && url.port == 443 &&
             url.username.isEmpty() && url.password.isEmpty())
-        val auth = authFor?.invoke(url)
+        auth?.requireCurrent()
         val request = Request.Builder().url(url)
             .header("Accept", accept)
             .header("User-Agent", "Mozilla/5.0")
@@ -277,10 +282,14 @@ internal class PublicNovelWeb(
             .build()
         return try {
             val response = http.request(request, "$label $operation", url.toString(), pinnedRoute = auth?.route, decodeText = decode)
-            if (auth != null && !auth.current()) throw NovelAccessException("$label 账号已切换，请重新读取。")
+            auth?.requireCurrent()
             response.text
         } catch (error: SourceException) {
-            if (error.httpStatus == 401) throw NovelAccessException("$label 要求在原站登录。", signInRequired = true)
+            auth?.requireCurrent()
+            if (error.httpStatus == 401) {
+                auth?.rejected?.invoke()
+                throw NovelAccessException("$label 要求在原站登录。", signInRequired = true)
+            }
             if (error.httpStatus == 403) {
                 throw NovelAccessException("$label 暂时拒绝访问，请查看原站提示。")
             }
@@ -288,15 +297,20 @@ internal class PublicNovelWeb(
         }
     }
 
+    private fun NovelWebsiteRequestAuth.requireCurrent() {
+        if (!current()) throw NovelAccessException("$label 账号或线路已变化，请重新读取。")
+    }
+
     suspend fun document(url: HttpUrl, operation: String, referer: String = origin.toString()): Document {
-        val source = text(url, operation, referer)
+        val auth = authFor?.invoke(url)
+        val source = fetch(url, operation, referer, auth)
         return withContext(Dispatchers.Default) {
             val doc = Ksoup.parse(source, url.toString())
-            val title = doc.title()
-            if (title.contains("Just a moment", ignoreCase = true) || title.contains("Attention Required", ignoreCase = true) ||
-                doc.selectFirst("#challenge-form, #cf-challenge-running") != null
-            ) throw NovelAccessException("$label 要求在原站完成访问验证。")
-            if (title.trim() in setOf("会员登录", "會員登錄", "用户登录", "用戶登錄", "会员登陆", "请先登录")) {
+            auth?.requireCurrent()
+            if (doc.novelChallenge()) throw NovelAccessException("$label 要求在原站完成访问验证。")
+            val loginPage = if (authFor == null) doc.novelLoginPage() else doc.wenkuLoginPage()
+            if (loginPage) {
+                auth?.rejected?.invoke()
                 throw NovelAccessException("$label 要求在原站登录。", signInRequired = true)
             }
             doc

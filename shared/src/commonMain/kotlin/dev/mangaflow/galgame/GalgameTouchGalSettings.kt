@@ -1,112 +1,143 @@
 package dev.mangaflow.galgame
 
-import dev.mangaflow.ui.MangaFormField
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Lock
+import androidx.compose.material.icons.outlined.Warning
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.setValue
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import dev.mangaflow.platform.LocalMangaContext
+import dev.mangaflow.ui.MangaFormField
 import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionTextButton
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
+
+private enum class TokenAction { NONE, EDIT, REPLACE, REMOVE }
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun GalTouchGalSettings(
-    configured: Boolean, loaded: Boolean, failed: Boolean, onRetry: () -> Unit, onChanged: (Boolean) -> Unit,
+    enabled: Boolean = true, ownsPage: () -> Boolean = { true },
+    account: TouchGalAccount = rememberTouchGalAccount(),
 ) {
     val context = LocalMangaContext.current
     val openWebsite = LocalGalWebsiteOpener.current
     val scope = rememberCoroutineScope()
-    val notifyChanged by rememberUpdatedState(onChanged)
-    var removing by remember(context, configured) { mutableStateOf(false) }
-    var editing by remember(context) { mutableStateOf(false) }
+    val owner = account.owner
+    val active by rememberUpdatedState(enabled)
+    val owns by rememberUpdatedState(ownsPage)
+    // Never restore an old draft or confirmation into another authorization session.
+    var action by remember(context, owner) { mutableStateOf(TokenAction.NONE) }
+    var input by remember(context, owner) { mutableStateOf("") }
     var busy by remember(context) { mutableStateOf(false) }
-    var input by remember(context) { mutableStateOf("") }
-    var error by remember(context) { mutableStateOf<String?>(null) }
-
-    if (!loaded) {
-        if (failed) MotionTextButton(onClick = onRetry) { Text("配置读取失败 · 重试") }
-        else Text("正在读取本机授权…", style = MaterialTheme.typography.bodySmall)
-        return
+    var error by remember(context, owner) { mutableStateOf<String?>(null) }
+    fun current() = active && owns() && owner === touchGalSessionChanges.value
+    val available = enabled && !busy
+    val colors = MaterialTheme.colorScheme
+    val typed = input.trim()
+    val valid = input.length <= 500 && isGalTouchGalToken(typed)
+    val replacing = account.saved || account.failed || account.rejected
+    fun edit(next: TokenAction) {
+        if (!current() || busy) return
+        if (next == TokenAction.NONE) input = ""
+        action = next
+        error = null
     }
-
-    fun applyToken(value: String?) {
-        if (busy) return
+    fun commit(value: String?) {
+        if (!current() || busy || account.reading) return
+        if (value == null) {
+            if (action != TokenAction.REMOVE || !account.saved) return
+        } else if (!valid || input.trim() != value ||
+            action != (if (replacing) TokenAction.REPLACE else TokenAction.EDIT)) return
         busy = true
         error = null
         scope.launch {
             try {
-                // Saving is an explicit action. Report the resulting configuration even if the picker closes.
-                withContext(NonCancellable) {
-                    if (value == null) clearGalTouchGalToken(context) else saveGalTouchGalToken(context, value)
-                    input = ""
-                    editing = false
-                    notifyChanged(value != null)
-                }
+                if (current()) updateGalTouchGalToken(context, owner, value)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
-                error = "无法更新本机的 TouchGal 配置。"
+                error = "未能确认更改，请重新核对本机授权。游戏记录和存档已保留。"
             } finally {
                 busy = false
             }
         }
     }
-
-    Text(if (configured) "TouchGal · 本机已保存 API Token" else "TouchGal · 需要开发者 API Token",
-        style = MaterialTheme.typography.bodySmall)
-    if (editing) {
-        MangaFormField(
-            value = input,
-            onValueChange = { input = it.take(500) },
-            label = { Text("TouchGal API Token") },
-            placeholder = { Text("tgal_live_…") },
-            singleLine = true,
-            enabled = !busy,
-            visualTransformation = PasswordVisualTransformation(),
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
-            modifier = Modifier.fillMaxWidth(),
-        )
-    }
-    error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        if (removing && configured) {
-            MotionTextButton(onClick = { removing = false }, enabled = !busy) { Text("取消") }
-            MotionTextButton(onClick = { applyToken(null) }, enabled = !busy) { Text("确认移除本机授权") }
-        } else if (editing) {
-            val typed = input.trim()
-            MotionButton(onClick = { applyToken(typed) }, enabled = !busy && isGalTouchGalToken(typed)) {
-                Text("保存 Token")
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        val tone = if (account.needsAttention) colors.error else colors.primary
+        Row(Modifier.fillMaxWidth().semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite },
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Icon(if (account.needsAttention) Icons.Outlined.Warning else Icons.Outlined.Lock,
+                null, Modifier.size(19.dp), tint = tone)
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text(if (busy) "正在更新本机授权…" else "TouchGal · ${account.status}",
+                    style = MaterialTheme.typography.titleSmall, color = tone)
+                Text(account.detail, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
             }
-            MotionTextButton(onClick = { input = ""; editing = false }, enabled = !busy) { Text("取消") }
-        } else {
-            MotionTextButton(onClick = { editing = true }, enabled = !busy) {
-                Text(if (configured) "更换 Token" else "填写 Token")
+        }
+        if (account.reading) return@Column
+        when (action) {
+            TokenAction.EDIT -> {
+                MangaFormField(input, { if (!busy && action == TokenAction.EDIT) input = it.take(501) },
+                    label = { Text("TouchGal API Token") },
+                    placeholder = { Text("tgal_live_…") },
+                    singleLine = true, enabled = available, isError = input.isNotEmpty() && !valid,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
+                    modifier = Modifier.fillMaxWidth())
+                val issue = input.isNotEmpty() && !valid
+                Text(when {
+                    input.length > 500 -> "内容过长，请只粘贴完整的 Token。"
+                    issue -> "请粘贴以 tgal_live_ 开头的 Token，无需 Bearer 前缀。"
+                    else -> "仅保存到本机安全存储，保存时不会发送验证请求。"
+                }, style = MaterialTheme.typography.bodySmall, color = if (issue) colors.error else colors.onSurfaceVariant)
             }
-            if (configured) MotionTextButton(onClick = { removing = true }, enabled = !busy) { Text("移除 Token") }
-            if (!configured) MotionTextButton(onClick = {
-                if (!openWebsite(TOUCHGAL_DEVELOPER_PAGE, "TouchGal 开发者门户")) {
-                    error = "无法打开 TouchGal 开发者门户。"
+            TokenAction.REPLACE -> Text("更换后会清除本次在线搜索和旧账号的来源结果。游戏库、游玩记录与存档保留。",
+                style = MaterialTheme.typography.bodyMedium)
+            TokenAction.REMOVE -> Text("仅从本机移除 Token，并清除本次在线搜索。不会撤销原站授权或删除游戏记录和存档。",
+                style = MaterialTheme.typography.bodyMedium)
+            TokenAction.NONE -> Unit
+        }
+        error?.let { Text(it, color = colors.error, style = MaterialTheme.typography.bodySmall) }
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), itemVerticalAlignment = Alignment.CenterVertically) {
+            when (action) {
+                TokenAction.EDIT -> MotionButton(onClick = {
+                    if (valid && input.trim() == typed) {
+                        if (replacing) edit(TokenAction.REPLACE) else commit(typed)
+                    }
+                }, enabled = available && valid) { Text(if (replacing) "下一步" else "保存到本机") }
+                TokenAction.REPLACE -> MotionButton(onClick = { commit(typed) }, enabled = available && valid) { Text("确认更换") }
+                TokenAction.REMOVE -> MotionButton(onClick = { commit(null) }, enabled = available) { Text("确认移除") }
+                TokenAction.NONE -> {
+                    if (account.failed) MotionTextButton(onClick = {
+                        if (current() && !busy) { error = null; account.retry() }
+                    }, enabled = available) { Text("重新读取") }
+                    MotionTextButton(onClick = { edit(TokenAction.EDIT) }, enabled = available) {
+                        Text(if (replacing) "更换 Token" else "填写 Token")
+                    }
+                    if (account.saved) MotionTextButton(onClick = { edit(TokenAction.REMOVE) },
+                        enabled = available) { Text("移除授权") }
+                    MotionTextButton(onClick = {
+                        if (current() && !busy && !openWebsite(TOUCHGAL_DEVELOPER_PAGE, "TouchGal 开发者门户"))
+                            error = "无法打开 TouchGal 开发者门户。"
+                    }, enabled = available) { Text("开发者门户") }
                 }
-            }) { Text("开发者门户") }
+            }
+            if (action != TokenAction.NONE) MotionTextButton(onClick = { edit(TokenAction.NONE) }, enabled = available) {
+                Text("取消")
+            }
         }
     }
 }

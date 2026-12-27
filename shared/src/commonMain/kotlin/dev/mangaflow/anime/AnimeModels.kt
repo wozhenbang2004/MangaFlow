@@ -255,7 +255,24 @@ data class AnimeEpisodeOption(
     val confirmed: Boolean = false,
 )
 
-data class AnimeTrackingAccount(val providerId: String, val ownerId: String, val displayName: String)
+data class AnimeTrackingAccount(val providerId: String, val ownerId: String, val displayName: String,
+    val session: Long = 0L)
+
+enum class AnimeTrackingAccess(val label: String) {
+    NONE("未连接"), SAVED("已保存授权"), CHECKED("身份已核实"), UNREADABLE("凭据待读取"),
+    REFUSED("请求被拒绝"), RETRY("暂未核实"), REAUTHORIZE("需重新授权"), CHANGED("身份不符"),
+}
+
+data class AnimeTrackingHealth(
+    val access: AnimeTrackingAccess = AnimeTrackingAccess.NONE,
+    val checkedAt: Long? = null,
+    val message: String? = null,
+)
+
+enum class AnimeTrackingTask(val label: String) {
+    READ("正在读取本机授权"), CONNECT("正在验证新授权"), CHECK("正在核实账号身份"),
+    DISCONNECT("正在断开账号"), REVIEW("正在读取远端进度"), APPLY("正在应用本机选择"), WRITE("正在核对并回写"),
+}
 
 /** Only confirmed MAIN-episode numbers belong here; specials remain independently owned locally. */
 data class AnimeTrackingSnapshot(
@@ -279,6 +296,8 @@ data class AnimeTrackingReview(
     val remoteNumbers: Set<Double>,
     val remoteSubjectId: String,
     val localRevision: Long,
+    val needsRecheck: Boolean = false,
+    val recheckReason: String? = null,
 )
 
 enum class AnimeSyncChoice { LOCAL, REMOTE, MERGE }
@@ -501,6 +520,10 @@ data class AnimeScreenState(
     val autoMatching: Boolean = false,
     val pendingPlayback: AnimePlaybackChoice? = null,
     val accounts: List<AnimeTrackingAccount> = emptyList(),
+    val trackingAccountsLoaded: Boolean = false,
+    val trackingHealth: Map<String, AnimeTrackingHealth> = emptyMap(),
+    val trackingTask: AnimeTrackingTask? = null,
+    val trackingProvider: String? = null,
     val reviews: List<AnimeTrackingReview> = emptyList(),
     val syncing: Boolean = false,
     val notice: String? = null,

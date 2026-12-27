@@ -167,7 +167,7 @@ internal fun CloudAccountHeader(
             pendingAction = null
             if (active && pending != null && profile?.username == pending.owner) when (pending.action) {
                 CopyAccountAction.SYNC -> onOpenSync?.invoke()
-                CopyAccountAction.LOGOUT -> if (state.canRetrySync || state.syncingFavorites.isNotEmpty()) confirmLogout = true else onLogout()
+                CopyAccountAction.LOGOUT -> confirmLogout = true
             }
         }) {
         FloatingPanel(Modifier.fillMaxWidth(), backdrop, cornerRadius = 24.dp) {
@@ -243,10 +243,12 @@ internal fun CloudAccountHeader(
     }
     MotionDialog(confirmLogout, onDismissRequest = { confirmLogout = false }, maximumWidth = 400.dp) {
         FloatingPanel(Modifier.fillMaxWidth(), backdrop, cornerRadius = 24.dp) {
-            Column(Modifier.then(if (desktop) Modifier.heightIn(max = LocalMangaWindow.current.height * .9f)
-                .verticalScroll(rememberScrollState()) else Modifier).padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("仍有内容待同步", style = MaterialTheme.typography.titleMedium)
-                Text("现在退出会停止本次同步。本机书架、下载和阅读进度会保留。",
+            Column(Modifier.heightIn(max = LocalMangaWindow.current.height * .9f)
+                .verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                val pending = state.canRetrySync || state.syncingFavorites.isNotEmpty()
+                Text(if (pending) "仍有内容待同步" else "退出拷贝账号？", style = MaterialTheme.typography.titleMedium)
+                Text(if (pending) "退出会停止同步并移除本机登录信息。书架、下载和阅读进度会保留。"
+                    else "这台设备会移除拷贝登录信息。本机书架、下载和阅读进度会保留。",
                     style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                     MotionTextButton(onClick = { confirmLogout = false }) { Text("保留登录") }

@@ -710,11 +710,15 @@ internal class GalGameLibrary(private val context: PlatformContext) {
         }
     }
 
+    private fun touchGalOwner(origins: List<GalOnlineGame>, online: GalOnlineGame? = null) =
+        if (online?.source == GalSource.TOUCHGAL || origins.any { it.source == GalSource.TOUCHGAL })
+            touchGalSessionChanges.value else null
+
     suspend fun setOnlineArtwork(
         online: GalOnlineGame, chosen: GalWorkImage, expected: GalGame?, origins: List<GalOnlineGame>,
     ) {
         val url = checkNotNull(galPublicWorkUrl(chosen.url)) { "无法使用这张图片。" }
-        mutate { current ->
+        mutate(touchGalOwner(origins, online)) { current ->
             // The selected build can belong to a linked source. Never redirect artwork to
             // another build or add a replacement if the selected record changed meanwhile.
             val matched = current.findOnline(online)
@@ -740,7 +744,7 @@ internal class GalGameLibrary(private val context: PlatformContext) {
     }
 
     suspend fun addOnline(game: GalOnlineGame, favorite: Boolean = false,
-        origins: List<GalOnlineGame> = emptyList()) = mutate { current ->
+        origins: List<GalOnlineGame> = emptyList()) = mutate(touchGalOwner(origins, game)) { current ->
         val existing = current.findOnline(game)
         existing.requireVisibleOnlineRecord()
         if (favorite || origins.isNotEmpty()) {
@@ -964,7 +968,7 @@ internal class GalGameLibrary(private val context: PlatformContext) {
         return GalLibraryFile("Kayo 游戏库 JSON", games)
     }
 
-    suspend fun toggleFavorite(expected: GalGame, origins: List<GalOnlineGame>) = mutate { current ->
+    suspend fun toggleFavorite(expected: GalGame, origins: List<GalOnlineGame>) = mutate(touchGalOwner(origins)) { current ->
         val target = current.firstOrNull { it.id == expected.id }
         if (target == null || !target.sameEditorFields(expected) || target.favorite != expected.favorite ||
             origins.isNotEmpty() && target !in DiscoveryLookup(current).visibleEditions(origins))
@@ -1463,7 +1467,14 @@ internal class GalGameLibrary(private val context: PlatformContext) {
         lastPlays.remove(id)
     }
 
-    private suspend fun mutate(transform: (List<GalGame>) -> List<GalGame>) = writeLock.withLock {
+    private suspend fun mutate(touchGal: Any? = null, transform: (List<GalGame>) -> List<GalGame>) = writeLock.withLock {
+        // Credential changes must also invalidate a catalogue operation queued on the
+        // library lock. Local edits, play receipts and save operations stay independent.
+        fun verifyAccount() {
+            if (touchGal != null && !touchGalAccessCurrent(touchGal))
+                throw GalLibraryConflict("TouchGal 授权已变化，请重新核对作品。")
+        }
+        verifyAccount()
         val current = checkNotNull(items) { "无法读取既有游戏库。" }
         val proposed = transform(current)
         if (proposed == current) return@withLock
@@ -1474,6 +1485,7 @@ internal class GalGameLibrary(private val context: PlatformContext) {
                 }
                 val json = JSONArray()
                 checked.forEach { json.put(encodeGalGame(it)) }
+                verifyAccount()
                 check(prefs.edit().putString("games", json.toString()).commit()) { "无法保存游戏库。" }
                 checked
             }

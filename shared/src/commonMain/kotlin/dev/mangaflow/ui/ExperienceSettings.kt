@@ -5,7 +5,6 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -47,6 +46,8 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.text.font.FontWeight
+import dev.mangaflow.ui.motion.rememberTabLabelPixels
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.Lifecycle
@@ -754,36 +755,47 @@ private fun <T> ExperienceIconChoices(choices: List<Triple<T, String, ImageVecto
     enabled: Boolean = true, selectedLabel: Boolean = false, modified: ((T) -> Boolean)? = null,
     stackedLabels: Boolean = false, navigation: Boolean = false, onSelected: (T) -> Unit) {
     val colors = MaterialTheme.colorScheme
-    val scroll = rememberScrollState()
-    val fontScale = androidx.compose.ui.platform.LocalDensity.current.fontScale.coerceAtLeast(1f)
+    if (choices.isEmpty()) return
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    val fontScale = density.fontScale.coerceAtLeast(1f)
+    val labels = choices.map { it.second }
+    val style = if (stackedLabels) MaterialTheme.typography.labelSmall else MaterialTheme.typography.labelMedium
+    val pixels = rememberTabLabelPixels(labels, style.fontSize, FontWeight.SemiBold, FontWeight.Normal)
+    val textWidth = with(density) { (pixels.maxOrNull() ?: 0f).toDp() }
+    val textSlot = maxOf(44.dp, textWidth + 16.dp)
+    val index = choices.indexOfFirst { it.first == selectedValue }
     BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val minimumSlot = when {
-            stackedLabels -> 52.dp * fontScale
-            selectedLabel -> 40.dp + MaterialTheme.typography.labelMedium.fontSize.value.dp *
-                fontScale * choices.maxOf { it.second.length }
-            else -> 44.dp
-        }
-        val trackWidth = maxOf(maxWidth, minimumSlot * choices.size)
-        val index = choices.indexOfFirst { it.first == selectedValue }
-        val motion = LocalMotionEnabled.current
-        val density = androidx.compose.ui.platform.LocalDensity.current
-        val viewport = maxWidth
-        // Opening the last category directly should also reveal its tab on a narrow phone.
-        LaunchedEffect(index, trackWidth, viewport, density, motion) {
-            if (trackWidth > viewport && index >= 0) {
-                val slot = with(density) { trackWidth.toPx() } / choices.size
-                val width = with(density) { viewport.toPx() }
-                if (index * slot < scroll.value || (index + 1) * slot > scroll.value + width) {
-                    val target = ((index + .5f) * slot - width / 2f).roundToInt().coerceAtLeast(0)
-                    if (motion && scroll.value != 0) scroll.animateScrollTo(target, tween(MangaMotion.Content))
-                    else scroll.scrollTo(target)
+        val room = maxWidth / choices.size
+        val showIcons = !selectedLabel || room >= textSlot + 28.dp
+        val minimum = if (stackedLabels || selectedLabel) textSlot else 44.dp
+        if (room < minimum) {
+            // Never crop the current setting or make users discover a hidden row by
+            // dragging sideways. A single trigger exposes the full list at large type.
+            var open by remember(enabled, labels) { mutableStateOf(false) }
+            val current = choices.getOrNull(index)
+            val changed = current?.let { modified?.invoke(it.first) } == true
+            val entries = choices.mapIndexed { i, (id, name, icon) ->
+                val title = if (modified?.invoke(id) == true) "$name · 已自定义" else name
+                ActionMenuEntry(title, enabled = enabled, icon = icon, selected = i == index) {
+                    open = false
+                    if (enabled) onSelected(id)
                 }
             }
-        }
-        Box(Modifier.fillMaxWidth().horizontalScroll(scroll)) {
+            Box(Modifier.fillMaxWidth()) {
+                MotionTextButton(onClick = { open = true }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                    enabled = enabled, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)) {
+                    if (current != null) Icon(current.third, null, Modifier.size(19.dp))
+                    Text(current?.second ?: "选择项目", Modifier.weight(1f).padding(horizontal = 10.dp),
+                        style = MaterialTheme.typography.titleSmall)
+                    if (changed) Text("已自定义", style = MaterialTheme.typography.labelMedium)
+                    Icon(Icons.Outlined.ExpandMore, "展开选择", Modifier.size(18.dp))
+                }
+                AnchoredActionMenu(open && enabled, entries, { open = false }, alignToStart = true)
+            }
+        } else {
             MotionTabs(selected = index, labels = choices.map { it.second }, enabled = enabled,
                 onSelect = { if (enabled) onSelected(choices[it].first) }, role = if (navigation) Role.Tab else Role.RadioButton,
-                modifier = Modifier.width(trackWidth).motionInputGate(enabled),
+                modifier = Modifier.fillMaxWidth().motionInputGate(enabled),
                 foreground = colors.primary, muted = colors.onSurfaceVariant,
                 track = colors.onSurface.copy(alpha = if (navigation) 0f else .025f),
                 indicator = colors.primary.copy(alpha = if (navigation) .85f else .10f),
@@ -808,7 +820,7 @@ private fun <T> ExperienceIconChoices(choices: List<Triple<T, String, ImageVecto
                         Text(title, style = MaterialTheme.typography.labelSmall, color = color, maxLines = 1)
                     } else Row(labelModifier, verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                        glyph()
+                        if (showIcons) glyph()
                         if (selectedLabel) Text(title, style = MaterialTheme.typography.labelMedium,
                             color = color, maxLines = 1)
                     }

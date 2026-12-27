@@ -217,7 +217,8 @@ internal fun rememberGalCatalogue(
                 return@LaunchedEffect
             val current = browseHistory[queryText] ?: GalBrowseBatch()
             val preserved = current.results[provider]?.takeIf { current.routes[provider] == version }?.games.orEmpty()
-            val next = if (result.error != null && !result.needsAuthorization) result.copy(games = preserved) else result
+            val next = if (result.error != null && !result.needsAuthorization && !result.accessDenied)
+                result.copy(games = preserved) else result
             publishBatch(current.copy(results = current.results + (provider to next), pending = current.pending - provider,
                 completedAt = current.completedAt + (provider to monotonicTimeMillis()), routes = current.routes + (provider to version)))
         }

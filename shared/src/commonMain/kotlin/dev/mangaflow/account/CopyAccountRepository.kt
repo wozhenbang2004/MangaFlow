@@ -62,6 +62,15 @@ data class CopyAccountSyncSnapshot(
 
 enum class CopyAccountSyncDomain { FAVORITES, PROGRESS }
 
+/** Runtime observations only. Clearing or replacing credentials resets their evidence. */
+enum class CopySessionAccess(val label: String, val detail: String, val needsAttention: Boolean = false) {
+    NONE("未连接", "连接后可查看云端书架与阅读历史"),
+    SAVED("本机已恢复", "尚未核验本次登录，读取云端书架时会核对"),
+    ACCEPTED("最近访问成功", "云端书架与阅读历史使用这份登录信息"),
+    REJECTED("需要重新登录", "站点拒绝了这次登录。请退出后重新登录，本机书架和进度保留。", true),
+    LIMITED("访问受限", "站点拒绝了这次访问。请稍后重试，登录信息仍保存在本机。", true),
+}
+
 enum class CopyLoginRoute(val label: String) {
     COPY_SETTINGS("拷贝设置"),
     SYSTEM("跟随系统"),
@@ -84,6 +93,8 @@ class CopyAccountRepository(context: Context) {
     private val sessionLock = SynchronizedObject()
     private val mutableProfile = MutableStateFlow<AccountProfile?>(null)
     val profile: StateFlow<AccountProfile?> = mutableProfile.asStateFlow()
+    private val observedAccess = MutableStateFlow(CopySessionAccess.NONE)
+    val access: StateFlow<CopySessionAccess> = observedAccess.asStateFlow()
     @kotlin.concurrent.Volatile private var version = 0L
     val sessionVersion: Long get() = version
     internal fun ownsShelfDisplaySession(username: String, expected: Long): Boolean = synchronized(sessionLock) {
@@ -329,6 +340,7 @@ class CopyAccountRepository(context: Context) {
             logoutRequested = true
             pendingLogin = null
             sessionCredential = null
+            observedAccess.value = CopySessionAccess.NONE
             mutableProfile.value = null
         }
         accountHttp.cancelAll()
@@ -870,16 +882,34 @@ class CopyAccountRepository(context: Context) {
         // Verify the isolated official form over the same system network used by its browser.
         val verificationRoute = if (lease.channel == AccountChannel.WEBSITE && websiteProfile)
             DownloadRouteSnapshot(DownloadRouteMode.SYSTEM) else null
-        val response = try {
-            accountHttp.request(request, operation, readAccountErrors = true, pinnedRoute = verificationRoute)
-        } catch (error: Exception) { ensureLease(lease); throw error }
-        ensureLease(lease)
-        val result = envelope(response, request.url, accountHttp, operation, maxChars, listOf(lease.token))
-        if (lease.channel == AccountChannel.RELAY_WEB && response.statusCode != 200) {
-            throw SourceException("$operation 未确认成功（HTTP ${response.statusCode}）。", httpStatus = response.statusCode)
+        try {
+            val response = accountHttp.request(request, operation, readAccountErrors = true, pinnedRoute = verificationRoute)
+            ensureLease(lease)
+            val result = envelope(response, request.url, accountHttp, operation, maxChars, listOf(lease.token))
+            if (lease.channel == AccountChannel.RELAY_WEB && response.statusCode != 200) {
+                throw SourceException("$operation 未确认成功（HTTP ${response.statusCode}）。", httpStatus = response.statusCode)
+            }
+            ensureLease(lease)
+            // Only an owner endpoint supplies evidence. Public catalogue/query replies
+            // can succeed anonymously and must never dismiss an authorization warning.
+            if (url.encodedPath.contains("/member/") && response.statusCode in 200..299)
+                observeAccess(lease, CopySessionAccess.ACCEPTED)
+            return result
+        } catch (error: Exception) {
+            ensureLease(lease)
+            when ((error as? SourceException)?.httpStatus) {
+                401 -> observeAccess(lease, CopySessionAccess.REJECTED)
+                403 -> observeAccess(lease, CopySessionAccess.LIMITED)
+            }
+            throw error
         }
-        ensureLease(lease)
-        return result
+    }
+
+    private fun observeAccess(lease: SessionLease, result: CopySessionAccess) = synchronized(sessionLock) {
+        if (lease.committed && version == lease.version && sessionCredential === lease.credential &&
+            !(result == CopySessionAccess.LIMITED && observedAccess.value == CopySessionAccess.REJECTED)) {
+            observedAccess.value = result
+        }
     }
 
     private fun envelope(response: SourceResponse, url: HttpUrl, http: SourceHttp, operation: String, maxChars: Int,
@@ -894,7 +924,8 @@ class CopyAccountRepository(context: Context) {
         val message = accountSourceMessage(root, secrets)
         when (code) {
             401, 403 -> throw SourceException("$operation 未通过（$code）" +
-                (if (message.isNotBlank()) "：$message" else "，登录状态无效或已过期，请重新登录。"), httpStatus = code)
+                (if (message.isNotBlank()) "：$message" else if (code == 403) "，当前访问受限，请稍后重试。"
+                    else "，请重新登录。"), httpStatus = code)
             209, 429 -> {
                 val retry = response.retryAfterSeconds
                 http.rememberPause(url, retry)
@@ -1063,6 +1094,7 @@ class CopyAccountRepository(context: Context) {
             logoutRequested = false
             pendingLogin = null
             sessionCredential = lease.credential
+            observedAccess.value = if (account.locallyRestored) CopySessionAccess.SAVED else CopySessionAccess.ACCEPTED
             version++
             mutableProfile.value = account
             account

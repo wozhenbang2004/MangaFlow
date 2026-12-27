@@ -194,6 +194,7 @@ import dev.mangaflow.ui.motion.MotionDialog
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionSwap
 import dev.mangaflow.ui.motion.MotionTabs
+import dev.mangaflow.ui.motion.rememberTabLabelPixels
 import dev.mangaflow.ui.motion.MotionTabTreatment
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.MangaMotion
@@ -681,8 +682,9 @@ fun SettingsScreen(
                         }
                     }
                     SettingsGroup("设备与数据")
-                    if (accountModel != null) SettingsLinkRow("账号中心", "站点授权、追踪与网盘", Icons.Outlined.ManageAccounts,
-                        inlineDetail = true, onClick = { showConnections = true })
+                    if (accountModel != null) AccountCenterLink(accountModel, animeController,
+                        showCopy = onOpenCopyAccount != null, showTracker = onOpenMangaTracking != null,
+                        showAnime = onOpenAnimeAccounts != null, showSources = sourceRegistry != null) { showConnections = true }
                     lanReadingSyncEntry()
                     if (driveMedia != null) SettingsLinkRow("网盘连接",
                         driveConnectionSummary(driveConnections) + if (driveConnections.isEmpty()) " · 点击连接" else "",
@@ -985,20 +987,28 @@ fun SettingsScreen(
                 backupFeedback?.kind == PreferenceNoticeKind.WORKING -> "正在处理备份"
                 else -> null
             }
-            SectionTabViewport(settingsCategory, labels.size, 252.dp * scale,
+            val pixels = rememberTabLabelPixels(labels, 14.sp, FontWeight.SemiBold, FontWeight.Normal)
+            val widest = with(LocalDensity.current) { (pixels.maxOrNull() ?: 0f).toDp() }
+            val minimum = maxOf(44.dp, widest + 14.dp) * labels.size
+            SectionTabViewport(settingsCategory, labels.size, minimum,
                 Modifier.padding(end = 48.dp).widthIn(max = 640.dp).fillMaxWidth()
                     .graphicsLayer { alpha = 1f - (reveal?.value ?: 0f) }
                     .then(if (android) Modifier else Modifier.sceneArrival(settingsScene, 0, (-7).dp))
                     .padding(horizontal = 14.dp, vertical = 6.dp)) { rail ->
+                val showAlertIcon = rail >= (widest + 26.dp) * labels.size
                 MotionTabs(settingsCategory, labels, onSelect = { foundSetting = null; selectSettingsCategory(it) },
                     modifier = Modifier.width(rail), track = colors.surfaceContainerHigh,
                     indicator = colors.surface, treatment = MotionTabTreatment.Soft, fullWidthIndicator = true,
                     controlHeight = maxOf(46.dp, 30.dp * scale), selectionBackdrop = sourceBackdrop,
                     itemContent = { index, selected, ink ->
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-                            Text(labels[index], color = ink, style = MaterialTheme.typography.labelLarge,
-                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal)
-                            if (index == 2 && dataAlert != null) Icon(Icons.Outlined.Info, dataAlert,
+                            val alert = dataAlert?.takeIf { index == 2 }
+                            Text(labels[index], color = if (!showAlertIcon && alert != null &&
+                                backupFeedback?.kind == PreferenceNoticeKind.ERROR) colors.error else ink,
+                                style = MaterialTheme.typography.labelLarge, maxLines = 1,
+                                modifier = Modifier.semantics { if (!showAlertIcon && alert != null) stateDescription = alert },
+                                fontWeight = if (selected || !showAlertIcon && alert != null) FontWeight.SemiBold else FontWeight.Normal)
+                            if (showAlertIcon && alert != null) Icon(Icons.Outlined.Info, alert,
                                 Modifier.size(14.dp), tint = if (backupFeedback?.kind == PreferenceNoticeKind.ERROR)
                                     colors.error else colors.primary)
                         }

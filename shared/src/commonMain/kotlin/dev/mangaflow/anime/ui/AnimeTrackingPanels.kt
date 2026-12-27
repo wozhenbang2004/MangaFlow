@@ -31,6 +31,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import dev.chrisbanes.haze.HazeState
 import dev.mangaflow.anime.*
 import dev.mangaflow.platform.PlatformKind
+import dev.mangaflow.platform.formatInstantMillis
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.tracking.MangaTrackingAuthorization
 import dev.mangaflow.tracking.MangaTrackingProvider
@@ -39,15 +40,20 @@ import dev.mangaflow.ui.motion.*
 import dev.mangaflow.ui.platform.NativeTrackingWebsiteLogin
 import dev.mangaflow.ui.platform.trackingWebsiteLoginSupported
 
+private enum class TrackingChange { NONE, RENEW, SWITCH, REMOVE }
+
 @Composable
 internal fun AnimeTrackingPanel(visible: Boolean, state: AnimeScreenState, controller: AnimeController,
     backdrop: HazeState, onDismiss: () -> Unit, onReview: () -> Unit) {
     var providerIndex by remember { mutableIntStateOf(0) }
     val provider = if (providerIndex == 0) "anime-bangumi" else "anime-anilist"
     val account = state.accounts.firstOrNull { it.providerId == provider }
-    var token by remember(provider) { mutableStateOf("") }
-    var manualCredential by remember(provider) { mutableStateOf(false) }
-    var websiteError by remember(provider) { mutableStateOf<String?>(null) }
+    val health = state.trackingHealth[provider] ?: AnimeTrackingHealth()
+    val task = state.trackingTask?.takeIf { state.trackingProvider == provider }
+    var change by remember(provider, account, visible) { mutableStateOf(TrackingChange.NONE) }
+    var token by remember(provider, account) { mutableStateOf("") }
+    var manualCredential by remember(provider, account) { mutableStateOf(false) }
+    var websiteError by remember(provider, account) { mutableStateOf<String?>(null) }
     var authorization by remember(controller) { mutableStateOf<MangaTrackingAuthorization?>(null) }
     val loginVisible by rememberUpdatedState(visible)
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -62,7 +68,7 @@ internal fun AnimeTrackingPanel(visible: Boolean, state: AnimeScreenState, contr
         websiteError = null
         manualCredential = false
         token = ""
-        authorization = controller.beginTrackingWebsite(provider, registering)
+        authorization = controller.beginTrackingWebsite(provider, registering, allowSwitch = change == TrackingChange.SWITCH)
     }
     val dismiss: () -> Unit = {
         authorization?.let { closeWebsite(it.id) }
@@ -71,12 +77,15 @@ internal fun AnimeTrackingPanel(visible: Boolean, state: AnimeScreenState, contr
         websiteError = null
         onDismiss()
     }
-    var remoteId by remember(provider, state.detail?.subject?.id) { mutableStateOf("") }
+    var remoteId by remember(provider, account, visible, state.detail?.subject?.id, state.libraryRestoreEpoch) { mutableStateOf("") }
     var requestedReview by remember { mutableStateOf(false) }
     var previousReviewIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     val accountName = animeProviderName(provider)
     LaunchedEffect(visible) {
-        if (!visible) {
+        if (visible) {
+            val issue = state.trackingHealth.entries.firstOrNull { it.value.access.blocksReview }?.key
+            if (issue != null) providerIndex = if (issue == "anime-anilist") 1 else 0
+        } else {
             authorization?.let { closeWebsite(it.id) }
             token = ""
             manualCredential = false
@@ -84,11 +93,13 @@ internal fun AnimeTrackingPanel(visible: Boolean, state: AnimeScreenState, contr
             requestedReview = false
         }
     }
-    DisposableEffect(controller, lifecycle, authorization?.id) {
+    DisposableEffect(controller, lifecycle, authorization?.id, provider, account) {
         val opened = authorization
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_STOP && opened != null && authorization?.id == opened.id)
-                closeWebsite(opened.id)
+            if (event == Lifecycle.Event.ON_STOP) {
+                token = ""
+                if (opened != null && authorization?.id == opened.id) closeWebsite(opened.id)
+            }
         }
         lifecycle.addObserver(observer)
         onDispose {
@@ -96,7 +107,8 @@ internal fun AnimeTrackingPanel(visible: Boolean, state: AnimeScreenState, contr
             opened?.let { controller.cancelTrackingWebsite(it.id) }
         }
     }
-    LaunchedEffect(state.syncing, state.reviews) {
+    LaunchedEffect(visible, state.syncing, state.reviews) {
+        if (!visible) return@LaunchedEffect
         if (requestedReview && !state.syncing) {
             requestedReview = false
             if (state.reviews.any { it.id !in previousReviewIds &&
@@ -167,20 +179,21 @@ internal fun AnimeTrackingPanel(visible: Boolean, state: AnimeScreenState, contr
                     return@Column
                 }
                 val services = listOf("Bangumi", "AniList")
-                val selectService: (Int) -> Unit = { providerIndex = it; requestedReview = false }
+                val selectService: (Int) -> Unit = {
+                    if (visible && !state.syncing) { providerIndex = it; requestedReview = false }
+                }
                 AnimePaneLayout(Modifier.weight(1f, fill = false), selectionKey = provider, compactHeader = {
-                    MotionTabs(providerIndex, services, onSelect = selectService,
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp).motionInputGate(!state.syncing),
-                        controlHeight = 44.dp)
+                    AnimeChoiceStrip(services, providerIndex, onSelect = selectService,
+                        modifier = Modifier.padding(horizontal = 20.dp), active = visible && !state.syncing)
                 }, sidebar = {
                     services.forEachIndexed { index, name ->
                         val id = if (index == 0) "anime-bangumi" else "anime-anilist"
-                        val identity = state.accounts.firstOrNull { it.providerId == id }
                         AnimePaneChoice(name, providerIndex == index, { selectService(index) },
-                            detail = identity?.let { it.displayName.ifBlank { it.ownerId } } ?: "未连接", enabled = !state.syncing)
+                            detail = if (!state.trackingAccountsLoaded) "正在读取" else
+                                state.trackingHealth[id]?.access?.label ?: "未连接", enabled = visible && !state.syncing)
                     }
                 }) { wide ->
-                    key(provider) {
+                    key(provider, account?.session) {
                         AnimeScrollableList(Modifier.fillMaxWidth().weight(1f, fill = false),
                             contentPadding = PaddingValues(start = if (wide) 6.dp else 20.dp, end = 20.dp, top = 14.dp, bottom = 18.dp),
                             verticalArrangement = Arrangement.spacedBy(14.dp)) {
@@ -191,35 +204,54 @@ internal fun AnimeTrackingPanel(visible: Boolean, state: AnimeScreenState, contr
                                     Text(detail.subject.title, style = animeWorkTitleStyle(), maxLines = 2, overflow = TextOverflow.Ellipsis)
                                 }
                             }
-                            item {
-                                Text("同步追番状态和已看集数。播放位置保存在这台设备。",
-                                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            if (!state.trackingAccountsLoaded) item {
+                                AnimeQuietLabel("正在读取本机授权")
                             }
-                            if (reviewBlock != null && account == null) item {
-                                AnimeSectionTitle(reviewBlock.first, reviewBlock.second)
+                            if (account != null) item(key = "account") {
+                                TrackingIdentity(account, health, change, backdrop,
+                                    enabled = visible && !state.syncing,
+                                    onCheck = { controller.checkTrackingAccount(account) },
+                                    onChoose = {
+                                        change = it
+                                        manualCredential = false
+                                        token = ""
+                                        websiteError = null
+                                    }, onDisconnect = { controller.disconnectTracking(account) })
                             }
-                            websiteError?.let { message -> item(key = "website-login-error") {
-                                Text(message, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-                            } }
-                            if (account == null) {
+                            val feedback = task?.label ?: websiteError ?: health.message
+                            if (feedback != null) item(key = "account-feedback") {
+                                Text(feedback, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                                    style = MaterialTheme.typography.bodySmall, color = if (task == null &&
+                                        (websiteError != null || health.access.blocksReview)) MaterialTheme.colorScheme.error
+                                    else MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            if (health.access == AnimeTrackingAccess.UNREADABLE) item {
+                                AnimeSectionTitle("无法读取 $accountName 凭据", "重读仅访问本机安全存储。")
+                                MotionButton({ controller.retryTrackingStorage(provider) },
+                                    enabled = visible && !state.syncing, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+                                    Text("重读本机授权")
+                                }
+                            } else if (state.trackingAccountsLoaded && (account == null ||
+                                change == TrackingChange.RENEW || change == TrackingChange.SWITCH)) {
                                 item {
-                                    AnimeSectionTitle("连接 $accountName", if (detail == null)
-                                        "连接后，可从支持的番剧详情核对进度" else null)
+                                    when (change) {
+                                        TrackingChange.SWITCH -> AnimeSectionTitle("切换 $accountName 账号",
+                                            "新身份验证成功后才替换本机授权。移除原账号的待核对差异，保留本机追番和观看记录。")
+                                        TrackingChange.RENEW -> AnimeSectionTitle("重新授权", "请登录同一账号，身份不符时不会替换原授权。")
+                                        else -> AnimeSectionTitle("连接 $accountName", "核对追番状态与已看集数。秒级播放位置保留在本机。")
+                                    }
                                 }
                                 if (websiteSupported && websiteConfigured) item {
-                                    MotionButton(onClick = { openWebsite(false) }, enabled = !state.syncing,
+                                    MotionButton(onClick = { openWebsite(false) }, enabled = visible && !state.syncing,
                                         modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
-                                        Text(if (state.syncing) "正在核对账号" else "登录 $accountName")
+                                        Text(if (change == TrackingChange.SWITCH) "登录并切换账号" else "登录 $accountName")
                                     }
-                                    AnimeQuietLabel(if (providerIndex == 0) "在官方页面登录并确认创建授权后，会返回这里核对账号。"
-                                        else "在官方页面授权后，会返回这里核对账号。", Modifier.padding(top = 6.dp))
                                 } else item {
                                     AnimeQuietLabel(if (websiteSupported) "当前安装包的 AniList 登录尚未配置。"
                                         else "当前设备的网页授权窗口不可用，可使用已有访问令牌连接。")
                                 }
                                 item {
-                                    if (websiteSupported) MotionTextButton(onClick = { openWebsite(true) }, enabled = !state.syncing,
+                                    if (websiteSupported && change != TrackingChange.RENEW) MotionTextButton(onClick = { openWebsite(true) }, enabled = visible && !state.syncing,
                                         modifier = Modifier.heightIn(min = 44.dp)) { Text("注册 $accountName") }
                                     MotionTextButton(onClick = {
                                         manualCredential = !manualCredential
@@ -231,40 +263,20 @@ internal fun AnimeTrackingPanel(visible: Boolean, state: AnimeScreenState, contr
                                     }
                                 }
                                 if (manualCredential) item {
-                                    AnimeTextField(token, { token = it }, "$accountName 访问令牌", secret = true,
-                                        enabled = !state.syncing)
+                                    AnimeTextField(token, {
+                                        token = it.takeIf { value -> value.length <= 16_384 }.orEmpty()
+                                        websiteError = if (it.length > 16_384) "令牌过长，请确认只粘贴访问令牌。" else null
+                                    }, "$accountName 访问令牌", secret = true, enabled = visible && !state.syncing)
                                     MotionButton(onClick = {
-                                        controller.connectTracking(provider, token)
+                                        controller.connectTracking(provider, token, account, change == TrackingChange.SWITCH)
                                         token = ""
                                         websiteError = null
-                                    }, enabled = token.isNotBlank() && !state.syncing,
+                                    }, enabled = visible && token.isNotBlank() && !state.syncing,
                                         modifier = Modifier.fillMaxWidth().padding(top = 8.dp).heightIn(min = 48.dp)) {
-                                        Text(if (state.syncing) "正在核对账号" else "连接并核对账号")
+                                        Text(if (change == TrackingChange.SWITCH) "验证并切换账号" else "连接并核对账号")
                                     }
                                 }
-                            } else {
-                                item {
-                                    Row(
-                                        Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
-                                            .background(MaterialTheme.colorScheme.surfaceContainerLow)
-                                            .padding(start = 14.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                    ) {
-                                        Icon(Icons.Outlined.AccountCircle, null, Modifier.size(22.dp),
-                                            tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                            Text(account.displayName.ifBlank { account.ownerId }, style = MaterialTheme.typography.titleMedium)
-                                            AnimeQuietLabel(accountName + " · 已连接")
-                                        }
-                                        MotionTextButton(onClick = { controller.disconnectTracking(provider) },
-                                            enabled = !state.syncing, modifier = Modifier.heightIn(min = 44.dp)) { Text("断开") }
-                                    }
-                                }
-                                if (websiteSupported && websiteConfigured) item(key = "website-reauthorize") {
-                                    MotionTextButton(onClick = { openWebsite(false) }, enabled = !state.syncing,
-                                        modifier = Modifier.heightIn(min = 44.dp)) { Text("重新登录 $accountName") }
-                                }
+                            } else if (account != null && change == TrackingChange.NONE && !health.access.blocksReview) {
                                 if (detail == null) item {
                                     AnimeSectionTitle("同步在番剧详情中进行", "打开一部番剧，再选择核对进度。")
                                 } else if (reviewBlock != null) item {
@@ -275,7 +287,8 @@ internal fun AnimeTrackingPanel(visible: Boolean, state: AnimeScreenState, contr
                                 } else {
                                     item { AnimeSectionTitle("核对进度", if (wide) null else detail.subject.title) }
                                     if (providerIndex == 1) item {
-                                        AnimeTextField(remoteId, { remoteId = it.filter(Char::isDigit) }, "AniList 动画条目 ID（首次关联必填）")
+                                        AnimeTextField(remoteId, { remoteId = it.filter(Char::isDigit) }, "AniList 动画条目 ID（首次关联必填）",
+                                            enabled = visible && !state.syncing)
                                         AnimeQuietLabel("只关联你指定的动画条目。已关联后可留空沿用；请先核对季度和版本。",
                                             Modifier.padding(top = 8.dp))
                                     }
@@ -284,20 +297,72 @@ internal fun AnimeTrackingPanel(visible: Boolean, state: AnimeScreenState, contr
                                             previousReviewIds = state.reviews.mapTo(mutableSetOf()) { it.id }
                                             requestedReview = true
                                             controller.reviewTracking(provider, remoteId.trim().takeIf { it.isNotBlank() })
-                                        }, enabled = !state.syncing,
+                                        }, enabled = visible && !state.syncing,
                                             modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
-                                            Text(if (state.syncing) "正在读取远端进度" else "查看进度差异")
+                                            Text("查看进度差异")
                                         }
                                     }
                                 }
                             }
-                            if (state.notice != null) item {
-                                Text(state.notice, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            }
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TrackingIdentity(account: AnimeTrackingAccount, health: AnimeTrackingHealth, change: TrackingChange,
+    backdrop: HazeState, enabled: Boolean, onCheck: () -> Unit, onChoose: (TrackingChange) -> Unit,
+    onDisconnect: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val name = animeProviderName(account.providerId)
+    val checked = remember(health.checkedAt) { health.checkedAt?.let { formatInstantMillis(it, "MM-dd HH:mm") } }
+    var menu by remember(account, enabled) { mutableStateOf(false) }
+    val renew = health.access.blocksReview
+    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(colors.surfaceContainerLow)
+        .padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Icon(Icons.Outlined.AccountCircle, null, Modifier.size(24.dp), tint = colors.onSurfaceVariant)
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text(account.displayName.ifBlank { name }, style = MaterialTheme.typography.titleMedium,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+                AnimeQuietLabel("$name · ID ${account.ownerId}")
+            }
+            if (change != TrackingChange.NONE) {
+                MotionTextButton({ onChoose(TrackingChange.NONE) }, enabled = enabled, modifier = Modifier.heightIn(min = 44.dp)) {
+                    Text("取消")
+                }
+            } else Box {
+                MotionIconButton({ menu = true }, Modifier.size(44.dp), enabled = enabled, tooltip = "管理授权") {
+                    Icon(Icons.Outlined.MoreHoriz, "管理授权", Modifier.size(20.dp))
+                }
+                AnchoredActionMenu(menu && enabled, listOf(
+                    ActionMenuEntry("重新授权") { if (enabled) onChoose(TrackingChange.RENEW) },
+                    ActionMenuEntry("切换账号") { if (enabled) onChoose(TrackingChange.SWITCH) },
+                    ActionMenuEntry("断开本机授权", destructive = true) { if (enabled) onChoose(TrackingChange.REMOVE) }
+                ), onDismiss = { menu = false }, backdrop = backdrop)
+            }
+        }
+        if (change == TrackingChange.REMOVE) {
+            AnimeQuietLabel("仅移除本机的 $name 番剧授权和待核对差异。追番、播放进度和远端记录均保留。")
+            MotionOutlinedButton(onDisconnect, enabled = enabled, modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp)) {
+                Text("确认断开", color = colors.error)
+            }
+        } else if (change == TrackingChange.NONE) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(Modifier.weight(1f)) {
+                    Text(health.access.label, style = MaterialTheme.typography.labelLarge,
+                        color = if (renew) colors.error else colors.onSurface)
+                    if (checked != null) AnimeQuietLabel("上次核实 · $checked")
+                    else if (health.access == AnimeTrackingAccess.SAVED) AnimeQuietLabel("本次尚未联网核实")
+                }
+                MotionTextButton({ if (renew) onChoose(TrackingChange.RENEW) else onCheck() },
+                    modifier = Modifier.heightIn(min = 44.dp), contentPadding = PaddingValues(horizontal = 6.dp),
+                    enabled = enabled) { Text(if (renew) "重新授权" else "核实身份") }
             }
         }
     }
@@ -345,7 +410,7 @@ internal fun AnimeProgressReviewPanel(visible: Boolean, state: AnimeScreenState,
                         Text("选择要保留的追番状态和已看集数，然后应用到本机或同时同步到远端。",
                             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
-                    if (state.syncing) item { AnimeQuietLabel("正在核对所选内容，请稍候。") }
+                    if (state.syncing) item { AnimeQuietLabel(state.trackingTask?.label ?: "正在核对所选内容") }
                     if (state.reviews.isEmpty() && !state.syncing) item {
                         AnimeMessage("目前没有待复核项",
                             if (state.accounts.isEmpty()) "连接追番账号后，从番剧详情发起核对。"
@@ -353,11 +418,32 @@ internal fun AnimeProgressReviewPanel(visible: Boolean, state: AnimeScreenState,
                             action = if (state.accounts.isEmpty()) "连接账号" else "追番账号", onAction = onConnect)
                     }
                     items(state.reviews, key = { it.id }) { review ->
-                        AnimeReviewItem(review, !state.syncing, onRecheck = { onRecheck(review) }, onApply = { status, episodes, publish ->
-                            controller.applyReview(review.id, status, episodes, publish)
-                        })
+                        val health = state.trackingHealth[review.providerId]
+                        val account = state.accounts.firstOrNull { it.providerId == review.providerId }
+                        val reconnect = account == null || health?.access?.blocksReview == true
+                        val revision = state.library.firstOrNull { it.subject.id == review.subjectId }?.revision ?: 0L
+                        if (reconnect || review.needsRecheck || revision != review.localRevision || state.libraryReadUnavailable) {
+                            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                AnimeSectionTitle(review.subjectTitle, animeProviderName(review.providerId) +
+                                    " · 条目 " + review.remoteSubjectId)
+                                AnimeQuietLabel(when {
+                                    reconnect -> "请先恢复账号授权。旧差异暂不能应用。"
+                                    state.libraryReadUnavailable -> "本地记录暂不可读，差异已保留。"
+                                    else -> "差异需重新读取，旧选择不会写入本机或远端。"
+                                })
+                                review.recheckReason?.let { AnimeQuietLabel(it) }
+                                MotionButton({ if (reconnect) onConnect() else onRecheck(review) },
+                                    enabled = visible && !state.syncing && (reconnect || !state.libraryReadUnavailable),
+                                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+                                    Text(if (reconnect) "管理追番授权" else "重新核对这部番剧")
+                                }
+                            }
+                        } else AnimeReviewItem(review, visible && !state.syncing, accountLabel = account?.displayName.orEmpty(),
+                            onRecheck = { onRecheck(review) }, onApply = { status, episodes, publish ->
+                                controller.applyReview(review.id, status, episodes, publish)
+                            })
                     }
-                    if (state.notice != null) item {
+                    if (state.notice != null && state.reviews.none { it.recheckReason == state.notice }) item {
                         Text(state.notice, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
@@ -368,14 +454,14 @@ internal fun AnimeProgressReviewPanel(visible: Boolean, state: AnimeScreenState,
 }
 
 @Composable
-private fun AnimeReviewItem(review: AnimeTrackingReview, enabled: Boolean, onRecheck: () -> Unit,
+private fun AnimeReviewItem(review: AnimeTrackingReview, enabled: Boolean, accountLabel: String, onRecheck: () -> Unit,
     onApply: (AnimeSyncChoice, AnimeSyncChoice, Boolean) -> Unit) {
     // A refreshed evidence set clears the draft. A transient network failure does not fabricate another row.
     var status by remember(review.id, review.localRevision, review.localStatus, review.remoteStatus) {
-        mutableStateOf<AnimeSyncChoice?>(null)
+        mutableStateOf(AnimeSyncChoice.LOCAL.takeIf { review.localStatus == review.remoteStatus })
     }
     var episodes by remember(review.id, review.localRevision, review.localNumbers, review.remoteNumbers) {
-        mutableStateOf<AnimeSyncChoice?>(null)
+        mutableStateOf(AnimeSyncChoice.LOCAL.takeIf { review.localNumbers == review.remoteNumbers })
     }
     var expandedNumbers by remember(review.id) { mutableStateOf(false) }
     val colors = MaterialTheme.colorScheme
@@ -383,7 +469,8 @@ private fun AnimeReviewItem(review: AnimeTrackingReview, enabled: Boolean, onRec
         verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(review.subjectTitle, style = animeWorkTitleStyle(large = true))
-            AnimeQuietLabel(animeProviderName(review.providerId) + " · 条目 " + review.remoteSubjectId)
+            AnimeQuietLabel(listOf(animeProviderName(review.providerId), accountLabel, "条目 " + review.remoteSubjectId)
+                .filter(String::isNotBlank).joinToString(" · "))
         }
         BoxWithConstraints(Modifier.fillMaxWidth()) {
             val scale = LocalMangaWindow.current.fontScale
@@ -443,7 +530,7 @@ private fun AnimeReviewItem(review: AnimeTrackingReview, enabled: Boolean, onRec
                 color = colors.onSurfaceVariant)
         }
         val selectedStatus = if (status == AnimeSyncChoice.REMOTE) review.remoteStatus else review.localStatus
-        if (status != null && selectedStatus == null) AnimeQuietLabel("所选状态为未追番；应用后保留本机观看记录。")
+        if (status != null && selectedStatus == null) AnimeQuietLabel("所选状态为未追番，仅应用到本机。远端取消收藏请在原站操作。")
         val canApply = enabled && status != null && episodes != null
         if (status != null && episodes != null) Text("将采用" +
             (if (status == AnimeSyncChoice.LOCAL) "本机状态" else "远端状态") + "与" +
@@ -453,7 +540,7 @@ private fun AnimeReviewItem(review: AnimeTrackingReview, enabled: Boolean, onRec
         MotionButton(onClick = { status?.let { s -> episodes?.let { e -> onApply(s, e, false) } } },
             enabled = canApply, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("应用到本机") }
         MotionTextButton(onClick = { status?.let { s -> episodes?.let { e -> onApply(s, e, true) } } },
-            enabled = canApply, modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp)) {
+            enabled = canApply && selectedStatus != null, modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp)) {
             Text("应用并回写 " + animeProviderName(review.providerId))
         }
         MotionTextButton(onClick = onRecheck, enabled = enabled, modifier = Modifier.heightIn(min = 44.dp)) {

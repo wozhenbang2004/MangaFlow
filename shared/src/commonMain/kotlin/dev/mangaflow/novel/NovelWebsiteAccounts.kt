@@ -11,6 +11,8 @@ import dev.mangaflow.net.HttpUrl
 import dev.mangaflow.net.HttpUrl.Companion.toHttpUrl
 import dev.mangaflow.net.Request
 import dev.mangaflow.platform.PlatformContext
+import dev.mangaflow.platform.monotonicTimeMillis
+import dev.mangaflow.platform.wallTimeMillis
 import dev.mangaflow.platform.storage.applicationContext
 import dev.mangaflow.platform.storage.deleteSecret
 import dev.mangaflow.platform.storage.readSecret
@@ -29,19 +31,31 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 internal data class NovelWebsiteProfile(val userId: String, val displayName: String)
-internal class NovelWebsiteRequestAuth(val cookie: String, val route: DownloadRouteSnapshot, val current: () -> Boolean)
+internal class NovelWebsiteRequestAuth(
+    val cookie: String, val route: DownloadRouteSnapshot, val current: () -> Boolean, val rejected: suspend () -> Unit,
+)
 
 internal class NovelWebsiteAccounts private constructor(private val context: PlatformContext) {
     private class WenkuSession(val userInfo: String, val sessionId: String, val profile: NovelWebsiteProfile) {
+        val confirmations = atomic(0L)
         fun cookie(): String = if (sessionId.isEmpty()) "jieqiUserInfo=$userInfo"
             else "jieqiUserInfo=$userInfo; PHPSESSID=$sessionId"
+
+        fun encoded(expired: Boolean = false) = JSONObject().put("userInfo", userInfo).put("sessionId", sessionId)
+            .put("userId", profile.userId).put("displayName", profile.displayName).put("expired", expired).toString()
     }
+    private class Saved(val session: WenkuSession?, val state: WenkuAccountState)
 
     private val root = WENKU_ORIGIN.toHttpUrl()
     private val http = SourceHttp(sourceId = WENKU_ROUTE_ID)
     private val mutation = Mutex()
-    private val active = atomic(restoreWenku())
-    private val mutableWenkuProfile = MutableStateFlow(active.value?.profile)
+    private val active = atomic<WenkuSession?>(null)
+    private val mutableState = MutableStateFlow(restoreWenku().let { saved ->
+        active.value = saved.session
+        saved.state
+    })
+    val wenku8State = mutableState.asStateFlow()
+    private val mutableWenkuProfile = MutableStateFlow(mutableState.value.profile)
     val wenku8Profile = mutableWenkuProfile.asStateFlow()
     // A new login can refresh the same user account. Never use a cookie as a cache key.
     private val mutableSessionRevision = MutableStateFlow(0L)
@@ -52,71 +66,170 @@ internal class NovelWebsiteAccounts private constructor(private val context: Pla
             !(url.encodedPath.startsWith("/modules/article/") || url.encodedPath.startsWith("/novel/") ||
                 url.encodedPath.startsWith("/book/"))) return null
         val session = active.value ?: return null
+        val confirmed = session.confirmations.value
+        val owner = owner()
         val route = systemWenkuRoute() ?: return null
-        return NovelWebsiteRequestAuth(session.cookie(), route) { active.value === session }
+        if (!owns(owner, session)) return null
+        return NovelWebsiteRequestAuth(session.cookie(), route, { owns(owner, session) }) {
+            recordFailure(owner, session, confirmed, WenkuIssue.LOGIN)
+        }
     }
 
-    suspend fun connectWenku8(credentials: List<String>, expectedRouteRevision: String): NovelWebsiteProfile =
+    private fun owner() = WenkuOwner(mutableState.value.generation, DownloadRoutingStore.sourceRevision(WENKU_ROUTE_ID))
+
+    fun current(owner: WenkuOwner) = owner.generation == mutableState.value.generation &&
+        owner.route == DownloadRoutingStore.sourceRevision(WENKU_ROUTE_ID)
+
+    private fun owns(owner: WenkuOwner, session: WenkuSession) = active.value === session && current(owner)
+
+    private fun requireOwner(owner: WenkuOwner): DownloadRouteSnapshot {
+        if (mutableState.value.generation != owner.generation) throw WenkuFailure(WenkuIssue.CHANGED)
+        return requireWenkuRoute(owner.route)
+    }
+
+    // Hold the writer only for the final owner check and local publication.
+    // A slow website must never keep an old login alive after disconnection.
+    private fun publish(saved: Saved, replace: Boolean = true) {
+        active.value = null
+        mutableState.value = saved.state.copy(generation = mutableState.value.generation + 1)
+        active.value = saved.session
+        mutableWenkuProfile.value = saved.state.profile
+        // A rejected request must keep its error visible. No automatic retry
+        // or catalogue refresh as an anonymous reader on a login wall.
+        if (replace) mutableSessionRevision.value++
+    }
+
+    suspend fun reviewWenku8(credentials: List<String>, owner: WenkuOwner): WenkuReview =
         withContext(Dispatchers.IO) {
-            mutation.withLock {
-                require(credentials.size == 2) { "文库没有交付有效的登录会话。" }
-                val userInfo = credentials[0]
-                val sessionId = credentials[1]
-                require(acceptedCookie(userInfo) && (sessionId.isEmpty() || acceptedCookie(sessionId))) {
-                    "文库没有交付有效的登录会话。"
+            val userInfo = credentials.getOrNull(0)
+            val sessionId = credentials.getOrNull(1)
+            if (credentials.size != 2 || userInfo == null || sessionId == null ||
+                !acceptedCookie(userInfo) || sessionId.isNotEmpty() && !acceptedCookie(sessionId))
+                throw WenkuFailure(WenkuIssue.LOGIN)
+            val route = requireOwner(owner)
+            val pending = WenkuSession(userInfo, sessionId, NovelWebsiteProfile("", ""))
+            val profile = profileFrom(accountPage(PROFILE_PATH, "验证文库登录", pending, route))
+            currentCoroutineContext().ensureActive()
+            requireOwner(owner)
+            val checkedAt = wallTimeMillis()
+            val started = monotonicTimeMillis()
+            val ready = WenkuSession(userInfo, sessionId, profile)
+            WenkuReview(profile) {
+                withContext(Dispatchers.IO) {
+                    mutation.withLock {
+                        requireOwner(owner)
+                        if (monotonicTimeMillis() - started !in 0L..120_000L) throw WenkuFailure(WenkuIssue.REVIEW)
+                        currentCoroutineContext().ensureActive()
+                        // A failed candidate never replaces the previous working session.
+                        try { writeSecret(context, WENKU_SECRET, ready.encoded()) }
+                        catch (_: Exception) { throw WenkuFailure(WenkuIssue.SAVE) }
+                        publish(Saved(ready, WenkuAccountState(WenkuStatus.VERIFIED, profile, verifiedAt = checkedAt)))
+                    }
                 }
-                val route = requireWenkuRoute(expectedRouteRevision)
-                val pending = WenkuSession(userInfo, sessionId, NovelWebsiteProfile("", ""))
-                val profile = profileFrom(accountPage("userdetail.php?charset=gbk", "验证文库登录", pending, route))
-                requireWenkuRoute(expectedRouteRevision)
-                currentCoroutineContext().ensureActive()
-                val ready = WenkuSession(userInfo, sessionId, profile)
-                writeSecret(context, WENKU_SECRET, JSONObject().put("userInfo", userInfo).put("sessionId", sessionId)
-                    .put("userId", profile.userId).put("displayName", profile.displayName).toString())
-                active.value = ready
-                mutableSessionRevision.value++
-                mutableWenkuProfile.value = profile
-                profile
             }
         }
 
-    suspend fun disconnectWenku8() = withContext(Dispatchers.IO) {
+    suspend fun disconnectWenku8(generation: Long) = withContext(Dispatchers.IO) {
         mutation.withLock {
-            deleteSecret(context, WENKU_SECRET)
-            active.value = null
-            mutableSessionRevision.value++
-            mutableWenkuProfile.value = null
+            if (mutableState.value.generation != generation) throw WenkuFailure(WenkuIssue.CHANGED)
+            currentCoroutineContext().ensureActive()
+            try { deleteSecret(context, WENKU_SECRET) }
+            catch (_: Exception) { throw WenkuFailure(WenkuIssue.SAVE) }
+            publish(Saved(null, WenkuAccountState(WenkuStatus.EMPTY)))
         }
     }
 
-    /** Read the active account's default shelf. The official website owns changes to it. */
-    suspend fun wenku8Shelf(): List<NovelBook> = withContext(Dispatchers.IO) {
-        val session = active.value ?: throw NovelAccessException("请先连接轻小说文库账号。")
-        val url = "modules/article/bookcase.php?charset=gbk"
-        val route = systemWenkuRoute() ?: throw NovelAccessException("文库账号书架需要使用系统网络线路。")
-        val document = accountPage(url, "读取文库书架", session, route)
-        require(active.value === session) { "文库账号已切换，请重新读取书架。" }
-        val books = document.select("table.grid a[href], td.odd a[href], td.even a[href]").mapNotNull { row ->
-            val link = root.resolve(row.attr("href")) ?: return@mapNotNull null
-            if (!link.isHttps || link.host != root.host || link.port != 443) return@mapNotNull null
-            val id = bookPath.matchEntire(link.encodedPath)?.groupValues?.get(1)
-                ?: link.queryParameter("id")?.takeIf { link.encodedPath == "/modules/article/articleinfo.php" && isPublicNovelId(it) }
-                ?: return@mapNotNull null
-            val title = row.text().trim().takeIf(String::isNotEmpty) ?: return@mapNotNull null
-            NovelBook("wenku8", id, title, url = WENKU_ORIGIN + "book/$id.htm")
-        }.distinctBy { it.id }
-        check(books.isNotEmpty() || document.selectFirst("select[name=classlist]") != null) {
-            "文库没有返回可识别的账号书架，请检查官网会话。"
+    suspend fun rereadWenku8(generation: Long) = withContext(Dispatchers.IO) {
+        mutation.withLock {
+            if (mutableState.value.generation != generation || mutableState.value.status != WenkuStatus.STORAGE)
+                throw WenkuFailure(WenkuIssue.CHANGED)
+            val saved = restoreWenku()
+            currentCoroutineContext().ensureActive()
+            if (saved.state.status == WenkuStatus.STORAGE) throw WenkuFailure(WenkuIssue.SAVE)
+            publish(saved)
         }
-        books
     }
+
+    private suspend fun recordFailure(owner: WenkuOwner, session: WenkuSession, confirmed: Long, issue: WenkuIssue) =
+        withContext(Dispatchers.IO) {
+            mutation.withLock {
+                if (!owns(owner, session) || session.confirmations.value != confirmed) return@withLock
+                val previous = mutableState.value
+                if (issue == WenkuIssue.LOGIN) {
+                    // Retain the record but quarantine the rejected session,
+                    // including after a restart when the secure write succeeds.
+                    active.value = null
+                    val stored = runCatching { writeSecret(context, WENKU_SECRET, session.encoded(expired = true)) }.isSuccess
+                    val detail = if (stored) WenkuStatus.EXPIRED.description
+                        else "文库要求重新登录。本次已停用原会话，但无法保存失效标记，请检查系统安全存储。"
+                    publish(Saved(null, previous.copy(status = WenkuStatus.EXPIRED, detail = detail)), replace = false)
+                } else {
+                    val status = if (issue == WenkuIssue.DENIED) WenkuStatus.DENIED else WenkuStatus.UNKNOWN
+                    mutableState.value = previous.copy(status = status, detail = issue.message + " 原登录已保留。")
+                }
+            }
+        }
+
+    private suspend fun <T> accountRead(
+        owner: WenkuOwner, path: String, operation: String, verify: Boolean,
+        parse: (Document, NovelWebsiteProfile) -> T,
+    ): T = withContext(Dispatchers.IO) {
+        val route = requireOwner(owner)
+        val session = active.value ?: throw WenkuFailure(WenkuIssue.LOGIN)
+        val confirmed = session.confirmations.value
+        if (!owns(owner, session)) throw WenkuFailure(WenkuIssue.CHANGED)
+        val outcome = novelResult { parse(accountPage(path, operation, session, route), session.profile) }
+        currentCoroutineContext().ensureActive()
+        if (!owns(owner, session)) throw WenkuFailure(WenkuIssue.CHANGED)
+        val result = outcome.getOrElse { error ->
+            val issue = error.wenkuIssue()
+            recordFailure(owner, session, confirmed, issue)
+            throw WenkuFailure(issue)
+        }
+        mutation.withLock {
+            if (!owns(owner, session)) throw WenkuFailure(WenkuIssue.CHANGED)
+            val previous = mutableState.value
+            if (verify) {
+                // A late rejection from a request started before this profile
+                // verification cannot invalidate the newer confirmation.
+                session.confirmations.incrementAndGet()
+                mutableState.value = previous.copy(status = WenkuStatus.VERIFIED, verifiedAt = wallTimeMillis(),
+                    detail = WenkuStatus.VERIFIED.description)
+            } else if (previous.attention) {
+                val status = if (previous.verifiedAt == 0L) WenkuStatus.SAVED else WenkuStatus.VERIFIED
+                mutableState.value = previous.copy(status = status, detail = status.description)
+            }
+        }
+        result
+    }
+
+    suspend fun verifyWenku8(owner: WenkuOwner): Unit = accountRead(owner, PROFILE_PATH, "验证文库登录", true) { doc, expected ->
+        if (profileFrom(doc).userId != expected.userId) throw WenkuFailure(WenkuIssue.LOGIN)
+    }
+
+    /** Read the active account's default shelf. The official website owns changes to it. */
+    suspend fun wenku8Shelf(owner: WenkuOwner): List<NovelBook> =
+        accountRead(owner, "modules/article/bookcase.php?charset=gbk", "读取文库书架", false) { document, _ ->
+            val books = document.select("table.grid a[href], td.odd a[href], td.even a[href]").mapNotNull { row ->
+                val link = root.resolve(row.attr("href")) ?: return@mapNotNull null
+                if (!link.isHttps || link.host != root.host || link.port != 443 ||
+                    link.username.isNotEmpty() || link.password.isNotEmpty()) return@mapNotNull null
+                val id = bookPath.matchEntire(link.encodedPath)?.groupValues?.get(1)
+                    ?: link.queryParameter("id")?.takeIf { link.encodedPath == "/modules/article/articleinfo.php" && isPublicNovelId(it) }
+                    ?: return@mapNotNull null
+                val title = row.text().trim().takeIf(String::isNotEmpty) ?: return@mapNotNull null
+                NovelBook("wenku8", id, title, url = WENKU_ORIGIN + "book/$id.htm")
+            }.distinctBy { it.id }
+            if (books.isEmpty() && document.selectFirst("select[name=classlist]") == null) throw WenkuFailure(WenkuIssue.UNKNOWN)
+            books
+        }
 
     private fun systemWenkuRoute(): DownloadRouteSnapshot? =
         DownloadRoutingStore.activeSourceSnapshot(WENKU_ROUTE_ID).takeIf { it.mode == DownloadRouteMode.SYSTEM }
 
     private fun requireWenkuRoute(revision: String): DownloadRouteSnapshot =
         systemWenkuRoute()?.takeIf { DownloadRoutingStore.sourceRevision(WENKU_ROUTE_ID) == revision }
-            ?: throw NovelAccessException("轻小说文库的网络线路已变化，请重新打开官网登录。")
+            ?: throw WenkuFailure(WenkuIssue.ROUTE)
 
     private suspend fun accountPage(
         path: String,
@@ -130,32 +243,39 @@ internal class NovelWebsiteAccounts private constructor(private val context: Pla
             .header("Cookie", session.cookie()).build()
         val text = http.request(request, operation, url.toString(), pinnedRoute = route, maximumBytes = 2L * 1024 * 1024,
             decodeText = ::decodeWenkuWebsiteText).text
-        return Ksoup.parse(text, url.toString())
+        return Ksoup.parse(text, url.toString()).also { doc ->
+            if (doc.novelChallenge()) throw WenkuFailure(WenkuIssue.DENIED)
+            if (doc.wenkuLoginPage()) throw WenkuFailure(WenkuIssue.LOGIN)
+        }
     }
 
-    private fun restoreWenku(): WenkuSession? = runCatching {
-        val raw = readSecret(context, WENKU_SECRET) ?: return@runCatching null
+    private fun restoreWenku(): Saved = runCatching {
+        val raw = readSecret(context, WENKU_SECRET) ?: return@runCatching Saved(null, WenkuAccountState(WenkuStatus.EMPTY))
         val saved = JSONObject(raw)
-        val userInfo = saved.optString("userInfo")
-        val sessionId = saved.optString("sessionId")
-        val profile = NovelWebsiteProfile(saved.optString("userId"), saved.optString("displayName"))
-        if (acceptedCookie(userInfo) && (sessionId.isEmpty() || acceptedCookie(sessionId)) &&
-            profile.userId.matches(userIdPattern) && profile.displayName.isNotBlank()) WenkuSession(userInfo, sessionId, profile)
-        else null
-    }.getOrNull()
+        val userInfo = saved.opt("userInfo") as String
+        val sessionId = if (saved.has("sessionId")) saved.opt("sessionId") as String else ""
+        val profile = NovelWebsiteProfile(saved.opt("userId") as String, saved.opt("displayName") as String)
+        require(acceptedCookie(userInfo) && (sessionId.isEmpty() || acceptedCookie(sessionId)) &&
+            profile.userId.matches(userIdPattern) && profile.displayName.isNotBlank() && profile.displayName.length <= 120)
+        require(!saved.has("expired") || saved.opt("expired") is Boolean)
+        if (saved.optBoolean("expired")) Saved(null, WenkuAccountState(WenkuStatus.EXPIRED, profile))
+        else Saved(WenkuSession(userInfo, sessionId, profile), WenkuAccountState(WenkuStatus.SAVED, profile))
+    }.getOrElse { Saved(null, WenkuAccountState(WenkuStatus.STORAGE)) }
 
     private fun profileFrom(doc: Document): NovelWebsiteProfile {
         val identity = doc.select("tr[align=left]").mapNotNull { row ->
             val label = row.selectFirst("td.odd")?.text()?.trim()?.trimEnd('：', ':') ?: return@mapNotNull null
             val value = row.selectFirst("td.even")?.text()?.trim() ?: return@mapNotNull null
             label to value
-        }.toMap()
-        val id = identity["用户ID"] ?: identity["用戶ID"] ?: ""
-        val username = (identity["用户名"] ?: identity["用戶名"] ?: "").take(120)
-        if (!id.matches(userIdPattern) || username.isBlank()) {
-            throw NovelAccessException("文库没有确认账号身份，请在官网完成登录后重新连接。")
         }
-        val nickname = (identity["昵称"] ?: identity["暱稱"] ?: "").substringBefore('(').substringBefore('（').trim().take(120)
+        fun field(first: String, second: String) = identity.filter { it.first == first || it.first == second }
+            .map { it.second }.distinct().singleOrNull().orEmpty()
+        val id = field("用户ID", "用戶ID")
+        val username = field("用户名", "用戶名").take(120)
+        if (!id.matches(userIdPattern) || username.isBlank()) {
+            throw WenkuFailure(WenkuIssue.UNKNOWN)
+        }
+        val nickname = field("昵称", "暱稱").substringBefore('(').substringBefore('（').trim().take(120)
         return NovelWebsiteProfile(id, nickname.ifBlank { username })
     }
 
@@ -166,10 +286,14 @@ internal class NovelWebsiteAccounts private constructor(private val context: Pla
         const val LINOVEL_LOGIN_URL = "https://www.linovel.net/auth/login"
         const val SF_LOGIN_URL = "https://passport.sfacg.com/Login.aspx"
         private const val WENKU_SECRET = "novel-wenku8-website-session-v1"
+        private const val PROFILE_PATH = "userdetail.php?charset=gbk"
         private val userIdPattern = Regex("[1-9][0-9]{0,19}")
         private val bookPath = Regex("^/book/([1-9][0-9]{0,8})\\.htm$")
         private val singletonLock = SynchronizedObject()
-        private var instance: NovelWebsiteAccounts? = null
+        @kotlin.concurrent.Volatile private var instance: NovelWebsiteAccounts? = null
+
+        /** Settings badges never start or wait for secure-storage restoration. */
+        internal fun initialized(): NovelWebsiteAccounts? = instance
 
         fun get(context: PlatformContext): NovelWebsiteAccounts = synchronized(singletonLock) {
             instance ?: NovelWebsiteAccounts(context.applicationContext).also { instance = it }

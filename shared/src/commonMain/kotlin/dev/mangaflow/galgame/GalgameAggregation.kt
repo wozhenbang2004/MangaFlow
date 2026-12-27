@@ -80,12 +80,13 @@ internal data class GalRelatedResults(
     val error: String? = null,
     val hint: String? = null,
     val needsAuthorization: Boolean = false,
+    val accessDenied: Boolean = false,
 )
 
 // One provider owns the complete operation. Timing out a secondary lookup must leave
 // independently identified candidates available for manual inspection.
 internal suspend fun readRelatedGalSource(
-    context: PlatformContext, game: GalOnlineGame, source: GalSource,
+    context: PlatformContext, game: GalOnlineGame, source: GalSource, owner: Any,
 ): GalRelatedResults = withContext(Dispatchers.Default) {
     val vndb = normalizedGalVndbId(game.vndbId)
     val titleKeys = game.titleKeys()
@@ -94,6 +95,7 @@ internal suspend fun readRelatedGalSource(
     val matches = linkedMapOf<String, GalOnlineGame>()
     var error: String? = null
     var needsAuthorization = false
+    var accessDenied = false
     try {
         val finished = withTimeoutOrNull(25_000L) {
             if (source in setOf(GalSource.NEXTMOE, GalSource.SHIONLIB) && vndb != null) {
@@ -119,10 +121,11 @@ internal suspend fun readRelatedGalSource(
                 }
             }
             for (term in searchable) {
-                val result = browseGalSource(context, source, term)
+                val result = browseGalSource(context, source, term, owner = owner)
                 if (result.error != null) {
                     error = result.error
                     needsAuthorization = result.needsAuthorization
+                    accessDenied = result.accessDenied
                     // Do not immediately repeat a failed or rate-limited request with another alias.
                     break
                 }
@@ -157,7 +160,8 @@ internal suspend fun readRelatedGalSource(
     val (confirmed, candidates) = matches.values.filterNot(game::galCatalogIdentityConflict).partition(game::sameGalWork)
     val hint = if (searchable.isEmpty() && confirmed.isEmpty() && error == null)
         terms.firstNotNullOfOrNull { source.queryHint(it) } else null
-    if (needsAuthorization) GalRelatedResults(error = error, needsAuthorization = true)
+    if (needsAuthorization || accessDenied) GalRelatedResults(error = error,
+        needsAuthorization = needsAuthorization, accessDenied = accessDenied)
     else GalRelatedResults(confirmed.take(4), candidates.take(5), error.takeIf { confirmed.isEmpty() }, hint)
 }
 

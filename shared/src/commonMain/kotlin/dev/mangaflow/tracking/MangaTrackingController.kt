@@ -199,20 +199,30 @@ class MangaTrackingController(
         }
     }
 
-    fun disconnect(provider: MangaTrackingProvider) {
+    internal fun verifyAccount(account: MangaTrackingAccount) = action(account.provider) {
+        check(mutable.value.accounts[account.provider] == account) { "账号已变化，请先核对当前账号。" }
+        repository.verifyAccount(account)
+        mutable.update { it.copy(message = account.provider.label + " 身份核验通过，未更改云端进度。") }
+    }
+
+    internal fun disconnect(expected: MangaTrackingAccount) {
+        val provider = expected.provider
+        if (mutable.value.accounts[provider] != expected) return
         invalidateWebsiteAuthorization()
-        scope.launch {
+        action(provider) {
+            check(mutable.value.accounts[provider] == expected) { "账号已变化，未断开新连接。" }
+            withContext(Dispatchers.IO) { repository.disconnect(provider, expected) }
+            mutable.update { it.copy(accounts = it.accounts - provider, reviews = it.reviews - provider,
+                candidates = it.candidates - provider, preview = null,
+                message = "已断开 " + provider.label + "，已确认的条目保留在本机。") }
             try {
-                withContext(Dispatchers.IO) { repository.disconnect(provider) }
-                mutable.update { it.copy(accounts = it.accounts - provider, reviews = it.reviews - provider,
-                    preview = null, message = "已断开 " + provider.label + "，已确认的条目保留在本机。") }
                 commit { current -> current.copy(
                     bindings = current.bindings.map { if (it.provider == provider) it.copy(autoSync = false) else it },
                     pending = current.pending.map { if (it.expected.provider == provider)
-                        it.copy(blocked = true, message = "账号已断开；重新连接后先核对云端结果。") else it },
+                        it.copy(blocked = true, message = "账号已断开，请连接原账号并核对云端结果。") else it },
                 ) }
             } catch (cancel: CancellationException) { throw cancel }
-            catch (_: Exception) { fail("未能完整保存断开状态，请检查设备存储后重试。") }
+            catch (_: Exception) { fail("已断开账号，但暂停同步的设置未完整保存。重新连接前请检查设备存储。") }
         }
     }
 
@@ -506,19 +516,25 @@ class MangaTrackingController(
         return MangaTrackingPending(binding.key, randomUuid(), remote, desired, automatic = true)
     }
 
+    private fun canProcess(item: MangaTrackingPending): Boolean {
+        val provider = item.expected.provider
+        return !item.blocked && (item.automatic || item.submitted) &&
+            mutable.value.accounts[provider]?.ownerId == item.expected.ownerId &&
+            repository.access.value[provider]?.needsAttention != true
+    }
+
     private fun startPump() {
         if (!active || !mutable.value.ready || pumpJob?.isActive == true) return
         val job = scope.launch(start = CoroutineStart.LAZY) {
             try {
                 while (active) {
-                    val next = mutable.value.pending.filter { !it.blocked && (it.automatic || it.submitted) &&
-                        mutable.value.accounts[it.expected.provider]?.ownerId == it.expected.ownerId }
+                    val next = mutable.value.pending.filter(::canProcess)
                         .minByOrNull { it.retryAt } ?: break
                     val wait = next.retryAt - wallTimeMillis()
                     if (wait > 0) { delay(wait.coerceAtMost(60_000)); continue }
                     operationMutex.withLock {
                         if (!active) return@withLock
-                        val current = mutable.value.pending.firstOrNull { it.token == next.token && !it.blocked }
+                        val current = mutable.value.pending.firstOrNull { it.token == next.token && canProcess(it) }
                         if (current != null) {
                             mutable.update { it.copy(syncing = true) }
                             try { performPending(current) }

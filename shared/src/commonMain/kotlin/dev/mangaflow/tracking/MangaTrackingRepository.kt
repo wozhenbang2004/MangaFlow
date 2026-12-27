@@ -23,6 +23,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -61,6 +63,8 @@ internal class MangaTrackingRepository(context: PlatformContext) {
     private val credentials = mutableMapOf<MangaTrackingProvider, Credential>()
     private val generations = mutableMapOf<MangaTrackingProvider, Long>()
     private val active = mutableMapOf<MangaTrackingProvider, MutableSet<TrackingHttp>>()
+    private val observed = MutableStateFlow<Map<MangaTrackingProvider, TrackingAccess>>(emptyMap())
+    val access = observed.asStateFlow()
     private val writeLocks = MangaTrackingProvider.entries.associateWith { Mutex() }
 
     init { DownloadRoutingStore.get(this.context) }
@@ -90,21 +94,41 @@ internal class MangaTrackingRepository(context: PlatformContext) {
                 writeSecret(context, secretKey(provider), JSONObject().put("token", clean)
                     .put("ownerId", identity.account.ownerId).put("displayName", identity.account.displayName).toString())
                 active.remove(provider)?.toList()?.forEach(TrackingHttp::close)
-                credentials[provider] = Credential(identity.account, clean, next)
+                val committed = identity.account.copy(generation = next)
+                credentials[provider] = Credential(committed, clean, next)
                 generations[provider] = next
                 loaded += provider
-                identity.account
+                observed.value = observed.value + (provider to TrackingAccess.VERIFIED)
+                committed
             }
         } }
     }
 
-    fun disconnect(provider: MangaTrackingProvider) = synchronized(lock) {
+    fun disconnect(provider: MangaTrackingProvider, expected: MangaTrackingAccount) = synchronized(lock) {
+        if (credentials[provider]?.account != expected) throw accountChanged()
         deleteSecret(context, secretKey(provider))
         generations[provider] = (generations[provider] ?: 0L) + 1
         credentials.remove(provider)
+        observed.value = observed.value - provider
         loaded += provider
         active.remove(provider)?.toList()?.forEach(TrackingHttp::close)
         Unit
+    }
+
+    /** Read only the official identity endpoint, never a collection or pending write. */
+    suspend fun verifyAccount(expected: MangaTrackingAccount) = using(expected.provider) { http, credential ->
+        if (expected != credential.account) throw accountChanged()
+        val current = identify(http, credential.token)
+        validateIdentity(credential, current, http)
+    }
+
+    private fun validateIdentity(credential: Credential, identity: Identity, http: TrackingHttp) {
+        ensureCurrent(credential)
+        if (identity.account.ownerId != credential.account.ownerId) {
+            http.observe(TrackingAccess.MISMATCH)
+            throw TrackingException(TrackingFailure.ACCOUNT, "站点返回的账号和本机记录不同，请重新授权后再核对。")
+        }
+        http.observe(TrackingAccess.VERIFIED)
     }
 
     suspend fun search(
@@ -196,7 +220,7 @@ internal class MangaTrackingRepository(context: PlatformContext) {
         require(id > 0) { "请关联有效的 Bangumi 游戏条目。" }
         ensureCurrent(credential)
         val identity = identify(http, credential.token)
-        if (identity.account.ownerId != credential.account.ownerId) throw accountChanged()
+        validateIdentity(credential, identity, http)
         if (identity.username in setOf("-", ".", "..") || identity.username.length > 100 ||
             identity.username.any { it.isISOControl() || it in "/\\?#" })
             throw TrackingException(TrackingFailure.ACCOUNT, "Bangumi 用户名无效，请重新连接账号。")
@@ -323,7 +347,7 @@ internal class MangaTrackingRepository(context: PlatformContext) {
         ensureCurrent(credential)
         val identity = if (http.provider == MangaTrackingProvider.BANGUMI) identify(http, credential.token)
             else Identity(credential.account, credential.account.ownerId)
-        if (identity.account.ownerId != credential.account.ownerId) throw accountChanged()
+        if (http.provider == MangaTrackingProvider.BANGUMI) validateIdentity(credential, identity, http)
         ensureCurrent(credential)
         val snapshot = when (http.provider) {
             MangaTrackingProvider.BANGUMI -> {
@@ -406,6 +430,7 @@ internal class MangaTrackingRepository(context: PlatformContext) {
         val errors = value.optJSONArray("errors")?.objects().orEmpty()
         if (errors.isNotEmpty()) {
             val expired = errors.any { it.optInt("status") == 401 }
+            if (expired) http.observe(TrackingAccess.REJECTED)
             throw TrackingException(if (expired) TrackingFailure.ACCOUNT else TrackingFailure.UNSUPPORTED,
                 if (expired) "AniList 授权已失效，请重新连接账号。"
                 else "AniList 没有完成请求，请核对授权、漫画条目和进度后重试。")
@@ -419,7 +444,17 @@ internal class MangaTrackingRepository(context: PlatformContext) {
         } }
         val http = synchronized(lock) {
             ensureCurrent(credential)
-            TrackingHttp(provider).also { active.getOrPut(provider) { mutableSetOf() }.add(it) }
+            val observation = ++credential.started
+            TrackingHttp(provider) { result ->
+                synchronized(lock) {
+                    // The result of a previous owner or older check must never replace a
+                    // newer check. A rejected candidate login has no observer at all.
+                    if (credentials[provider] === credential && observation >= credential.reported) {
+                        credential.reported = observation
+                        observed.value = observed.value + (provider to result)
+                    }
+                }
+            }.also { active.getOrPut(provider) { mutableSetOf() }.add(it) }
         }
         return try { block(http, credential) } finally {
             synchronized(lock) { active[provider]?.remove(http) }
@@ -450,7 +485,10 @@ internal class MangaTrackingRepository(context: PlatformContext) {
 
     private fun secretKey(provider: MangaTrackingProvider) = "manga-tracking-" + provider.id
     private fun accountChanged() = TrackingException(TrackingFailure.ACCOUNT, "账号已切换或断开，请重新对照当前账号。")
-    private data class Credential(val account: MangaTrackingAccount, val token: String, val generation: Long)
+    private class Credential(val account: MangaTrackingAccount, val token: String, val generation: Long) {
+        var started = 0L
+        var reported = 0L
+    }
     private data class Identity(val account: MangaTrackingAccount, val username: String)
 }
 
@@ -545,7 +583,10 @@ internal fun JSONObject.requiredNonnegative(key: String): Int = optString(key).t
 private data class TrackingResponse(val code: Int, val text: String)
 
 /** Fixed official origins; no redirects can carry a token outside its service. */
-private class TrackingHttp(val provider: MangaTrackingProvider) : AutoCloseable {
+private class TrackingHttp(
+    val provider: MangaTrackingProvider,
+    val observe: (TrackingAccess) -> Unit = {},
+) : AutoCloseable {
     private val client = NetworkClient(route = DownloadRoutingStore.activeSourceSnapshot("review." + provider.id))
 
     suspend fun request(
@@ -587,8 +628,10 @@ private class TrackingHttp(val provider: MangaTrackingProvider) : AutoCloseable 
                 ?: wallTimeMillis() + 60_000
             synchronized(paceLock) { pausedUntil[provider] = maxOf(pausedUntil[provider] ?: 0L, reset) }
         }
-        if (response.code == 401)
+        if (response.code == 401) {
+            observe(TrackingAccess.REJECTED)
             throw TrackingException(TrackingFailure.ACCOUNT, provider.label + " 授权已失效，请重新连接账号。")
+        }
         if (!(response.isSuccessful || allowNotFound && response.code == 404))
             throw TrackingException(if (response.code >= 500) TrackingFailure.NETWORK else TrackingFailure.UNSUPPORTED,
                 provider.label + " 请求未完成（HTTP " + response.code + "），请核对授权与条目。")

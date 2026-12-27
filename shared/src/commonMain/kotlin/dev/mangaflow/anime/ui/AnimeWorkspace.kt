@@ -66,6 +66,7 @@ private data class AnimeDetailVisit(
     val tagQuery: AnimeDiscoveryQuery? = null,
 )
 private class AnimeAgendaVisit(val visit: Pair<Long, Long>, val target: AnimeAgendaTarget)
+private class AnimeReviewVisit(val visit: Pair<Long, Long>, val review: AnimeTrackingReview)
 private data class AnimeDetailSearchOrigin(
     val subjectId: String, val query: String, val tagMode: Boolean, val tagDraft: String,
     val choosingTags: Boolean, val candidate: AnimeSourceTitle?, val tagQuery: AnimeDiscoveryQuery?,
@@ -465,7 +466,7 @@ private fun AnimeWorkspaceContent(
         if (windowFullscreen != null) windowFullscreen.setActive(enabled)
         else layoutFullscreen = enabled
     }
-    var recheckRequest by remember { mutableStateOf<AnimeTrackingReview?>(null) }
+    var recheckRequest by remember(controller) { mutableStateOf<AnimeReviewVisit?>(null) }
     val playing = !compactPlayback && (state.playbackTarget != null || state.resolving ||
         playbackPhase != AnimePlayerPhase.IDLE && playbackPhase != AnimePlayerPhase.RELEASED)
     // Entering the player can unmount the search shell before its animation reports a final frame.
@@ -1349,9 +1350,13 @@ private fun AnimeWorkspaceContent(
     LaunchedEffect(backRequest, active) {
         if (active && backRequest != consumedBackRequest) { consumedBackRequest = backRequest; back() }
     }
-    LaunchedEffect(state.detail, state.detailLoading, state.detailError, recheckRequest) {
-        val review = recheckRequest
-        if (review != null && state.detail?.subject?.id == review.subjectId && !state.detailLoading) {
+    LaunchedEffect(active, reviewsVisible, state.detail, state.detailLoading, state.detailError, state.reviews, recheckRequest) {
+        val pending = recheckRequest ?: return@LaunchedEffect
+        val review = pending.review
+        if (!active || !reviewsVisible || controller.relatedSourceVisit != pending.visit ||
+            controller.reviewSubject(review) == null) {
+            recheckRequest = null
+        } else if (state.detail?.subject?.id == review.subjectId && !state.detailLoading) {
             recheckRequest = null
             if (state.detailError == null) controller.reviewTracking(review.providerId, review.remoteSubjectId)
         }
@@ -1937,13 +1942,14 @@ private fun AnimeWorkspaceContent(
         onDismiss = { trackingVisible = false }, onReview = { reviewsVisible = true })
     AnimeProgressReviewPanel(reviewsVisible, state, controller, backdrop, onDismiss = { reviewsVisible = false },
         onConnect = { reviewsVisible = false; trackingVisible = true },
-        onRecheck = { review ->
+        onRecheck = retry@ { review ->
+            if (!active || !reviewsVisible || controller.state.value.syncing) return@retry
+            val subject = controller.reviewSubject(review) ?: return@retry
             if (state.detail?.subject?.id == review.subjectId && !state.detailLoading)
                 controller.reviewTracking(review.providerId, review.remoteSubjectId)
             else {
-                recheckRequest = review
-                open(state.library.firstOrNull { it.subject.id == review.subjectId }?.subject ?:
-                    AnimeSubject(review.subjectId, review.subjectTitle))
+                open(subject)
+                recheckRequest = AnimeReviewVisit(controller.relatedSourceVisit, review)
             }
         })
     AnimeResumePanel(state.pendingPlayback, backdrop, onChoose = controller::confirmPlayback,

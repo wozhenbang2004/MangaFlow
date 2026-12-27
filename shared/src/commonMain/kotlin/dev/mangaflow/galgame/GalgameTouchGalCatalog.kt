@@ -10,22 +10,15 @@ import dev.mangaflow.json.JSONArray
 import dev.mangaflow.json.JSONObject
 import dev.mangaflow.net.HttpUrl
 import dev.mangaflow.net.HttpUrl.Companion.toHttpUrlOrNull
+import dev.mangaflow.net.DownloadRoutingStore
 import dev.mangaflow.platform.PlatformContext
-import dev.mangaflow.platform.storage.deleteSecret
-import dev.mangaflow.platform.storage.readSecret
-import dev.mangaflow.platform.storage.writeSecret
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.IO
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
-private val touchGalSession = kotlinx.coroutines.flow.MutableStateFlow(Any())
-private val touchGalCredentials = Mutex()
-internal val touchGalSessionChanges: kotlinx.coroutines.flow.StateFlow<Any> get() = touchGalSession
-
 private const val TOUCHGAL_SOURCE = "galgame-touchgal"
-private const val TOUCHGAL_SECRET = "galgame_touchgal_api_token_v1"
 internal const val TOUCHGAL_DEVELOPER_PAGE = "https://developer.touchgal.com/"
 private val touchGalSite = animePublicUrl("https://www.touchgal.ink/")
 private val touchGalApi = animePublicUrl("https://developer.touchgal.com/api/v1/games")
@@ -37,32 +30,6 @@ private val touchGalTokenPattern = Regex("tgal_live_[-A-Za-z0-9._~+/]{1,480}=*")
 
 internal fun isGalTouchGalToken(value: String): Boolean = value.length in 11..500 && touchGalTokenPattern.matches(value)
 
-internal suspend fun hasGalTouchGalToken(context: PlatformContext): Boolean = readGalTouchGalToken(context) != null
-
-internal suspend fun saveGalTouchGalToken(context: PlatformContext, token: String) {
-    require(isGalTouchGalToken(token)) { "请输入有效格式的 TouchGal API Token。" }
-    withContext(Dispatchers.IO) {
-        touchGalCredentials.withLock {
-            writeSecret(context, TOUCHGAL_SECRET, token)
-            touchGalSession.value = Any()
-        }
-    }
-}
-
-internal suspend fun clearGalTouchGalToken(context: PlatformContext) = withContext(Dispatchers.IO) {
-    touchGalCredentials.withLock {
-        deleteSecret(context, TOUCHGAL_SECRET)
-        touchGalSession.value = Any()
-    }
-}
-
-private suspend fun readGalTouchGalToken(context: PlatformContext, owner: Any? = null): String? = withContext(Dispatchers.IO) {
-    touchGalCredentials.withLock {
-        if (owner != null && owner !== touchGalSession.value) return@withLock null
-        readSecret(context, TOUCHGAL_SECRET)?.takeIf(::isGalTouchGalToken)
-    }
-}
-
 // Public business endpoints documented by developer.touchgal.com; empty queries have no catalog endpoint.
 internal suspend fun browseGalTouchGal(context: PlatformContext, query: String, owner: Any): List<GalOnlineGame> {
     val keyword = query.trim()
@@ -70,22 +37,20 @@ internal suspend fun browseGalTouchGal(context: PlatformContext, query: String, 
     if (letters !in 3..100) return emptyList()
     val url = touchGalApi.newBuilder().addPathSegment("search").addQueryParameter("keyword", keyword)
         .addQueryParameter("limit", "24").addQueryParameter("allowNsfw", "false").build()
-    val data = readTouchGal(context, url, AnimeSourceStage.SEARCH, owner)
-    val rows = data.optJSONArray("items") ?: error("TouchGal 没有返回搜索列表。")
-    return withContext(Dispatchers.Default) {
+    return readTouchGal(context, url, AnimeSourceStage.SEARCH, owner) { data ->
+        val rows = data.optJSONArray("items") ?: error("TouchGal 没有返回搜索列表。")
         rows.objects().mapNotNull(::touchGalGame).distinctBy(GalOnlineGame::key).take(24)
     }
 }
 
-internal suspend fun readGalTouchGalDetail(context: PlatformContext, game: GalOnlineGame): GalOnlineGame? {
+internal suspend fun readGalTouchGalDetail(context: PlatformContext, game: GalOnlineGame, owner: Any): GalOnlineGame? {
     val id = touchGalWorkId(game) ?: return null
     val url = touchGalApi.newBuilder().addPathSegment(id).addQueryParameter("allowNsfw", "false").build()
-    val data = readTouchGal(context, url, AnimeSourceStage.METADATA)
-    check(data.optString("uniqueId") == id && galTouchGalPageId(data.text("touchgalUrl")) == id) {
-        "TouchGal 返回了其他作品的资料。"
-    }
-    return withContext(Dispatchers.Default) {
-        val updated = touchGalGame(data) ?: return@withContext null
+    return readTouchGal(context, url, AnimeSourceStage.METADATA, owner) { data ->
+        check(data.optString("uniqueId") == id && galTouchGalPageId(data.text("touchgalUrl")) == id) {
+            "TouchGal 返回了其他作品的资料。"
+        }
+        val updated = checkNotNull(touchGalGame(data))
         val image = data.text("bannerUrl").takeIf { it.length in 1..2048 }
             ?.let { runCatching { animePublicUrl(it).takeIf { art -> art.port == 443 }?.toString() }.getOrNull() }
         val intro = touchGalText(data.text("introduction"), 2_000).ifBlank { game.synopsis }
@@ -127,11 +92,11 @@ internal suspend fun readGalTouchGalDetail(context: PlatformContext, game: GalOn
     }
 }
 
-internal suspend fun loadGalTouchGalReleases(context: PlatformContext, game: GalOnlineGame): List<GalOnlineRelease> =
-    loadTouchGalReleases(context, game, TouchGalReleaseKind.GAME)
+internal suspend fun loadGalTouchGalReleases(context: PlatformContext, game: GalOnlineGame, owner: Any): List<GalOnlineRelease> =
+    loadTouchGalReleases(context, game, TouchGalReleaseKind.GAME, owner)
 
-internal suspend fun loadGalTouchGalPatchReleases(context: PlatformContext, game: GalOnlineGame): List<GalOnlineRelease> =
-    loadTouchGalReleases(context, game, TouchGalReleaseKind.PATCH)
+internal suspend fun loadGalTouchGalPatchReleases(context: PlatformContext, game: GalOnlineGame, owner: Any): List<GalOnlineRelease> =
+    loadTouchGalReleases(context, game, TouchGalReleaseKind.PATCH, owner)
 
 private enum class TouchGalReleaseKind(val endpoint: String, val section: String, val label: String) {
     GAME("resources", "galgame", "发行资源"),
@@ -142,14 +107,14 @@ private suspend fun loadTouchGalReleases(
     context: PlatformContext,
     game: GalOnlineGame,
     kind: TouchGalReleaseKind,
+    owner: Any,
 ): List<GalOnlineRelease> {
     val id = touchGalWorkId(game) ?: return emptyList()
     val device = currentGalDownloadPlatform ?: return emptyList()
     val url = touchGalApi.newBuilder().addPathSegment(id).addPathSegment(kind.endpoint)
         .addQueryParameter("allowNsfw", "false").build()
-    val data = readTouchGal(context, url, AnimeSourceStage.METADATA)
-    val rows = data.optJSONArray("items") ?: error("TouchGal 没有返回${kind.label}列表。")
-    return withContext(Dispatchers.Default) {
+    return readTouchGal(context, url, AnimeSourceStage.METADATA, owner) { data ->
+        val rows = data.optJSONArray("items") ?: error("TouchGal 没有返回${kind.label}列表。")
         rows.objects().mapNotNull { row ->
             // Its public resource API only exposes title, description, categories, sizes and the resource page.
             // A work's supported platforms do not describe the files in a particular resource or patch.
@@ -222,26 +187,47 @@ private fun touchGalFact(label: String, values: List<String>): GalWorkFact? =
 private fun touchGalText(raw: String, limit: Int): String = raw.take(16_384).takeIf(String::isNotEmpty)
     ?.let { Ksoup.parse(it).text().take(limit) }.orEmpty()
 
-internal class GalTouchGalAccessDenied(message: String) : IllegalStateException(message)
-
-private suspend fun readTouchGal(
-    context: PlatformContext, url: HttpUrl, stage: AnimeSourceStage, owner: Any = touchGalSession.value,
-): JSONObject {
-    val token = readGalTouchGalToken(context, owner) ?: throw GalTouchGalAccessDenied("请先在来源设置中保存 TouchGal API Token。")
-    return withGalCatalogHttp(context, TOUCHGAL_SOURCE) { http ->
-        val response = try {
-            http.json(url, stage, token = token, sameOriginRedirects = true)
-        } catch (failure: AnimeSourceException) {
-            when (failure.httpStatus) {
-                401 -> throw GalTouchGalAccessDenied("TouchGal API Token 无效、已被撤销或所属应用不可用。")
-                403 -> throw GalTouchGalAccessDenied("TouchGal 拒绝了当前应用的访问。")
-                else -> throw failure
+private suspend fun <T : Any> readTouchGal(
+    context: PlatformContext, url: HttpUrl, stage: AnimeSourceStage, owner: Any, parse: (JSONObject) -> T,
+): T {
+    val routing = DownloadRoutingStore.get(context)
+    val route = routing.sourceSnapshot(TOUCHGAL_SOURCE)
+    val request = beginTouchGalRequest(context, owner)
+    var received = false
+    fun currentRoute() = route == routing.sourceSnapshot(TOUCHGAL_SOURCE)
+    val result = try {
+        withGalCatalogHttp(context, TOUCHGAL_SOURCE) { http ->
+            check(owner === touchGalSessionChanges.value && currentRoute())
+            val response = http.request(url, stage, token = request.token, sameOriginRedirects = true)
+            received = true
+            check(response.url.encodedPath.trimEnd('/') == url.encodedPath.trimEnd('/'))
+            withContext(Dispatchers.Default) {
+                val payload = JSONObject(response.text)
+                check(payload.optBoolean("success"))
+                parse(checkNotNull(payload.optJSONObject("data")))
             }
         }
-        check(readGalTouchGalToken(context, owner) == token) { "TouchGal 凭据已更新，请重新加载。" }
-        check(response.optBoolean("success")) { "TouchGal 没有返回有效数据。" }
-        response.optJSONObject("data") ?: error("TouchGal 没有返回有效数据。")
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (failure: Exception) {
+        currentCoroutineContext().ensureActive()
+        if (!currentRoute()) throw failure
+        val http = failure as? AnimeSourceException
+        val state = when {
+            http?.httpStatus == 401 -> TouchGalState.REJECTED
+            http?.httpStatus == 403 -> TouchGalState.FORBIDDEN
+            http?.httpStatus == 503 -> TouchGalState.UNAVAILABLE
+            http?.httpStatus == 429 || (http?.retryAfterSeconds ?: 0L) > 0L -> TouchGalState.LIMITED
+            (http?.httpStatus ?: 0) >= 500 -> TouchGalState.UNAVAILABLE
+            !received && http?.httpStatus == null -> TouchGalState.CONNECTION
+            else -> TouchGalState.RESPONSE
+        }
+        request.finish(context, state, ::currentRoute)
+        if (state == TouchGalState.REJECTED || state == TouchGalState.FORBIDDEN) throw GalTouchGalAccessDenied(state)
+        throw failure
     }
+    request.finish(context, TouchGalState.ACCEPTED, ::currentRoute)
+    return result
 }
 
 private fun JSONArray?.touchGalStrings(maxLength: Int, limit: Int): List<String> = if (this == null) emptyList() else

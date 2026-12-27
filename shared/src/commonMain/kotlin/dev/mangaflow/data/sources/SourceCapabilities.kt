@@ -67,7 +67,9 @@ data class SourceFeed(val id: String, val title: String, val kind: SourceFeedKin
 data class SourceBrowseRequest(val feedId: String = "latest", val page: Int = 0,
     val options: List<String> = emptyList())
 data class SourceAccountState(val signedIn: Boolean = false, val displayName: String = "",
-    val hasCredentials: Boolean = signedIn)
+    val hasCredentials: Boolean = signedIn,
+    /** Local operation generation, independent of a provider's optional display name. */
+    val revision: Long = 0L)
 data class SourceFavoriteFolder(val id: String, val title: String)
 data class SourceComment(val id: String, val author: String, val content: String,
     val avatar: String = "", val time: String = "", val likes: Int = 0,

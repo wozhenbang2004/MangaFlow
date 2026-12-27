@@ -247,6 +247,7 @@ internal fun NovelDetailPane(
     onDownloadVolume: ((List<NovelChapter>) -> Unit)? = null,
     remoteFavorite: Boolean? = null,
     remoteFavoriteLoading: Boolean = false,
+    remoteFavoriteRequiresLogin: Boolean = false,
     onRemoteFavorite: (() -> Unit)? = null,
     onOpenComments: (() -> Unit)? = null,
     onOpenTracking: (() -> Unit)? = null,
@@ -620,6 +621,7 @@ internal fun NovelDetailPane(
                     enterVolume(openVolume, latest.id)
                 }) else null,
                 remoteFavorite = remoteFavorite, remoteFavoriteLoading = remoteFavoriteLoading,
+                remoteFavoriteRequiresLogin = remoteFavoriteRequiresLogin,
                 onRemoteFavorite = onRemoteFavorite,
             )
         }

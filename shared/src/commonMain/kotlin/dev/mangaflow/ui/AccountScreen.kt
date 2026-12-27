@@ -42,6 +42,7 @@ import dev.mangaflow.APP_DISPLAY_NAME
 import dev.mangaflow.AccountUiState
 import dev.mangaflow.account.CloudHistoryEntry
 import dev.mangaflow.account.CopyLoginRoute
+import dev.mangaflow.account.CopySessionAccess
 import dev.mangaflow.account.CopyShelfMetadata
 import dev.mangaflow.data.Manga
 import dev.mangaflow.data.MangaRepository
@@ -100,6 +101,7 @@ fun AccountScreen(
     metadataError: String? = null,
     onRetryMetadata: (() -> Unit)? = null,
     onGoShelf: () -> Unit = {},
+    access: CopySessionAccess = CopySessionAccess.NONE,
 ) {
     val desktop = platformKind == PlatformKind.DESKTOP
     val profile = state.profile
@@ -346,10 +348,10 @@ fun AccountScreen(
             AccountWorkspace(Modifier.fillMaxSize().mangaHazeSource(backdrop), mobileWidth = 480.dp,
                 top = contentTopPadding + 18.dp, bottom = 16.dp + bottomInset, sideInset = 24.dp,
                 overview = { wide ->
-                    if (desktop) DesktopAccountIdentity(state, wide)
-                    else AccountIdentity(if (profile.locallyRestored) "本地会话已恢复" else "拷贝已连接",
-                        if (profile.locallyRestored) "尚未联网确认有效性，收藏和历史请求会显示各自实际结果。"
-                        else "本机与拷贝收藏已汇入同一个书架。云端独有作品可直接查看，删除、同步与阅读进度仍分别管理。")
+                    if (desktop) DesktopAccountIdentity(state, wide, access)
+                    else AccountIdentity(access.label, if (access == CopySessionAccess.ACCEPTED)
+                        "本机与拷贝收藏已汇入同一个书架。云端独有作品可直接查看，删除、同步与阅读进度仍分别管理。"
+                        else access.detail)
                 }) {
                 if (desktop) Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     PreferenceSectionLabel("书架与同步", Modifier.padding(bottom = 6.dp))
@@ -401,13 +403,12 @@ private fun SecretVisibility(visible: Boolean, enabled: Boolean, onClick: () -> 
 }
 
 @Composable
-private fun DesktopAccountIdentity(state: AccountUiState, wide: Boolean) {
+private fun DesktopAccountIdentity(state: AccountUiState, wide: Boolean, access: CopySessionAccess = CopySessionAccess.NONE) {
     val colors = MaterialTheme.colorScheme
     val profile = state.profile
     val name = profile?.let { it.nickname.ifBlank { it.username } } ?: "匿名读者"
     val status = when {
-        profile?.locallyRestored == true -> "本地会话 · 等待验证"
-        profile != null -> "拷贝已连接"
+        profile != null -> access.label
         state.savedCredentialPresent -> "本机凭据已保留"
         else -> "未连接拷贝"
     }
@@ -419,10 +420,17 @@ private fun DesktopAccountIdentity(state: AccountUiState, wide: Boolean) {
             }
             Row(Modifier.padding(top = 3.dp), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                Box(Modifier.size(7.dp).background(if (profile != null && !profile.locallyRestored) mangaStatusColors().success
-                    else colors.onSurfaceVariant, androidx.compose.foundation.shape.CircleShape))
-                Text(status, style = MaterialTheme.typography.labelLarge, color = colors.onSurfaceVariant)
+                val tint = when {
+                    access.needsAttention -> colors.error
+                    access == CopySessionAccess.ACCEPTED -> mangaStatusColors().success
+                    else -> colors.onSurfaceVariant
+                }
+                Box(Modifier.size(7.dp).background(tint, androidx.compose.foundation.shape.CircleShape))
+                Text(status, style = MaterialTheme.typography.labelLarge,
+                    color = if (access.needsAttention) colors.error else colors.onSurfaceVariant)
             }
+            if (access.needsAttention) Text(access.detail, style = MaterialTheme.typography.bodySmall,
+                color = colors.onSurfaceVariant)
         }
     }
     if (wide) Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(15.dp)) {

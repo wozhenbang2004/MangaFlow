@@ -147,6 +147,7 @@ internal fun GalOnlinePanel(
     checks: GalAppChecks,
     lookup: GalGameLibrary.DiscoveryLookup,
     preferredVersion: GalVersionSelection?,
+    account: Any,
     ownsVisit: () -> Boolean,
     active: Boolean,
     state: SaveableStateHolder,
@@ -170,7 +171,6 @@ internal fun GalOnlinePanel(
     val tab = GalDetailTab.entries.firstOrNull { it.name == tabName } ?: GalDetailTab.OVERVIEW
     var returnToVersions by rememberSaveable(initial.stageId) { mutableStateOf(false) }
     val chosen = visitState.choice ?: initial
-    val account = remember(visitState) { touchGalSessionChanges.value }
     val currentSources by rememberUpdatedState(enabledSources)
     val currentActive by rememberUpdatedState(active)
     if (chosen.source !in enabledSources) {
@@ -180,14 +180,18 @@ internal fun GalOnlinePanel(
         return
     }
     fun ownsWork() = ownsVisit() && account === touchGalSessionChanges.value && chosen.source in currentSources &&
+        (chosen.source != GalSource.TOUCHGAL || touchGalAccessCurrent(account)) &&
         (visitState.choice ?: initial) == chosen
     var detailError by remember(chosen.stageId) { mutableStateOf(false) }
+    var detailProblem by remember(chosen.stageId) { mutableStateOf<String?>(null) }
     var detailAttempt by remember(chosen.stageId) { mutableStateOf(0) }
     var detailLoading by remember(chosen.stageId) { mutableStateOf(chosen.source in galDetailSources && chosen.stageId !in visitState.completed) }
-    LaunchedEffect(chosen.stageId, chosen.pageUrl, detailAttempt) {
+    LaunchedEffect(chosen.stageId, chosen.pageUrl, detailAttempt, account) {
+        if (!ownsWork()) return@LaunchedEffect
         if (chosen.source !in galDetailSources || (chosen.stageId in visitState.completed && detailAttempt == 0)) return@LaunchedEffect
         detailLoading = true
         detailError = false
+        detailProblem = null
         val owner = currentCoroutineContext()
         val refreshing = chosen.stageId in visitState.completed
         fun accepts(result: GalOnlineGame): Boolean =
@@ -196,7 +200,7 @@ internal fun GalOnlinePanel(
                 ownsWork()
         try {
             val detail = withTimeoutOrNull(24_000L) {
-                loadGalOnlineDetail(context, chosen) { partial ->
+                loadGalOnlineDetail(context, chosen, account) { partial ->
                     owner.ensureActive()
                     if (!refreshing && accepts(partial)) visitState.details = visitState.details + (chosen.stageId to partial)
                 }
@@ -208,7 +212,8 @@ internal fun GalOnlinePanel(
             } else detailError = true
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (_: Exception) {
+        } catch (failure: Exception) {
+            if (chosen.source == GalSource.TOUCHGAL && ownsWork()) detailProblem = galSourceFailure(failure)
             detailError = true
         } finally {
             detailLoading = false
@@ -438,6 +443,8 @@ internal fun GalOnlinePanel(
                             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     if (detailError || game.profile.warnings.isNotEmpty()) {
+                        detailProblem?.let { Text(it, style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error) }
                         if (detailError && chosen.stageId in visitState.details) Text("更新失败，已保留上次读取的资料。",
                             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         MotionTextButton(onClick = { detailAttempt++ }, enabled = !detailLoading) {
@@ -499,7 +506,8 @@ internal fun GalOnlinePanel(
                         Text("${device?.title} 下载资源", style = MaterialTheme.typography.labelLarge,
                             color = MaterialTheme.colorScheme.onSurfaceVariant)
                         key(game.stageId) {
-                            GalVersionList(game, library, visitState, checks, recordsById,
+                            GalVersionList(game, library, visitState, checks, recordsById, account,
+                                ownsPage = { ownsWork() && currentActive },
                                 canBind = canWrite && canOpenWork && !needsChoice, canInstall = canSave && canOpenWork,
                                 onDownload = { if (ownsWork() && currentActive) onDownload(game, it) },
                                 onPrepare = { downloadKey, password, destination ->
@@ -526,7 +534,9 @@ internal fun GalOnlinePanel(
                     }
                     GalPatchControls(game.title, game.vndbId, game.aliases, game.bangumiId,
                         game.pageUrl.takeIf { game.source == GalSource.TWO_D_FAN }, guide?.pageUrl)
-                    if (game.source == GalSource.TOUCHGAL) GalTouchGalPatchVersions(game)
+                    if (game.source == GalSource.TOUCHGAL) GalTouchGalPatchVersions(game, account) {
+                        ownsWork() && currentActive
+                    }
                 }
                 GalDetailTab.PEOPLE -> GalProfilePeople(game)
                 GalDetailTab.GALLERY -> {
@@ -559,7 +569,7 @@ internal fun GalOnlinePanel(
                     else GalWalkthroughControls(guide.source, guide.pageUrl)
                 }
                 GalDetailTab.SOURCES -> {
-                    GalSourceChoices(anchor, game, prelinked, enabledSources, acceptsDetailInput, visitState) { selected, confirmed ->
+                    GalSourceChoices(anchor, game, prelinked, enabledSources, acceptsDetailInput, visitState, account) { selected, confirmed ->
                         if (!currentAction() || !recordSettled() || selected.source !in currentSources) return@GalSourceChoices
                         if (confirmed && stored != null && stillSelected(stored) && selected.sameGalWork(game) &&
                             stored in lookup.visibleEditions(listOf(selected))) {
@@ -643,6 +653,7 @@ private fun GalDetailTools(
 private suspend fun loadGalOnlineDetail(
     context: PlatformContext,
     game: GalOnlineGame,
+    account: Any,
     onPartial: (GalOnlineGame) -> Unit,
 ): GalOnlineGame? = when (game.source) {
     GalSource.KUNGAL -> loadGalKungalDetail(context, game)
@@ -652,7 +663,7 @@ private suspend fun loadGalOnlineDetail(
     GalSource.TWO_D_FAN -> loadGal2DFanDetail(context, game)
     GalSource.NEXTMOE -> readGalNextMoeDetail(context, game)
     GalSource.SHIONLIB -> readGalShionlibDetail(context, game)
-    GalSource.TOUCHGAL -> readGalTouchGalDetail(context, game)
+    GalSource.TOUCHGAL -> readGalTouchGalDetail(context, game, account)
     GalSource.GALZY -> readGalGalzyDetail(context, game)
     GalSource.CNGAL -> loadGalChineseDetail(context, game)
     else -> game
@@ -699,6 +710,7 @@ private fun GalSourceChoices(
     enabledSources: List<GalSource>,
     active: Boolean,
     visit: GalWorkVisitState,
+    account: Any,
     onSelect: (GalOnlineGame, Boolean) -> Unit,
 ) {
     val context = LocalMangaContext.current
@@ -723,10 +735,10 @@ private fun GalSourceChoices(
         LaunchedEffect(visit, identity, refreshing) {
             val prior = visit.sourceMatches[provider]
             if (prior != null && !refreshing) return@LaunchedEffect
-            val result = readRelatedGalSource(context, anchor, provider)
+            val result = readRelatedGalSource(context, anchor, provider, account)
             currentCoroutineContext().ensureActive()
-            if (visit.matchIdentity == identity) {
-                val visible = if (result.error != null && !result.needsAuthorization && prior != null &&
+            if (visit.matchIdentity == identity && account === touchGalSessionChanges.value) {
+                val visible = if (result.error != null && !result.needsAuthorization && !result.accessDenied && prior != null &&
                     result.confirmed.isEmpty() && result.candidates.isEmpty()) {
                     result.copy(confirmed = prior.confirmed, candidates = prior.candidates)
                 } else result
@@ -871,6 +883,8 @@ private fun GalVersionList(
     visit: GalWorkVisitState,
     checks: GalAppChecks,
     recordsById: Map<String, GalGame>,
+    account: Any,
+    ownsPage: () -> Boolean,
     canBind: Boolean,
     canInstall: Boolean,
     onDownload: (GalDirectDownload) -> Unit,
@@ -888,6 +902,7 @@ private fun GalVersionList(
     val cacheKey = "${device.name}:${game.stageId}"
     var releases by remember(visit, cacheKey) { mutableStateOf(visit.releases[cacheKey]?.rows) }
     var releaseFailed by remember { mutableStateOf(false) }
+    var releaseProblem by remember { mutableStateOf<String?>(null) }
     var releaseAttempt by remember { mutableStateOf(0) }
     var resolving by remember { mutableStateOf<String?>(null) }
     var resolved by remember { mutableStateOf<Map<String, GalKungalResolved>>(emptyMap()) }
@@ -899,18 +914,20 @@ private fun GalVersionList(
             return@LaunchedEffect
         }
         releaseFailed = false
+        releaseProblem = null
         try {
             val result = withTimeoutOrNull(14_000L) {
                 when (game.source) {
                     GalSource.KUNGAL -> loadGalKungalReleases(context, game)
                     GalSource.GALZY -> loadGalGalzyReleases(context, game)
                     GalSource.SHIONLIB -> loadGalShionlibReleases(context, game)
-                    GalSource.TOUCHGAL -> loadGalTouchGalReleases(context, game)
+                    GalSource.TOUCHGAL -> loadGalTouchGalReleases(context, game, account)
                     GalSource.CNGAL -> loadGalChineseReleases(context, game)
                     else -> emptyList()
                 }
             }
             currentCoroutineContext().ensureActive()
+            if (account !== touchGalSessionChanges.value) return@LaunchedEffect
             if (result == null) releaseFailed = true else {
                 val rows = result.mapNotNull(GalOnlineRelease::forGalDevice)
                 releases = rows
@@ -920,7 +937,15 @@ private fun GalVersionList(
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (_: Exception) {
+        } catch (failure: Exception) {
+            if (account !== touchGalSessionChanges.value) return@LaunchedEffect
+            if (game.source == GalSource.TOUCHGAL) {
+                releaseProblem = galSourceFailure(failure)
+                if (failure is GalTouchGalAccessDenied) {
+                    visit.releases.remove(cacheKey)
+                    releases = null
+                }
+            }
             releaseFailed = true
         }
     }
@@ -958,6 +983,7 @@ private fun GalVersionList(
     }
     GalMoreVersions(directLimit, direct.size, "直连资源")
     if (hasList && releases == null && !releaseFailed) Text("正在读取发行版本…")
+    releaseProblem?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
     if (releaseFailed) MotionTextButton(onClick = { releaseAttempt++ }) {
         Text(if (releases == null) "发行版本暂时无法读取 · 重试" else "更新失败，保留上次的版本 · 重试")
     }
@@ -972,7 +998,8 @@ private fun GalVersionList(
         val downloadKey = resourceId?.let { kungalKey(it, release.kungalKind) } ?: galzyFile?.let(::galzyKey)
         if (downloadKey == null) {
             MotionButton(onClick = {
-                if (!openWebsite(release.url, release.label)) PlatformNotices.show("无法打开发行入口。")
+                if (ownsPage() && release in releases.orEmpty() && !openWebsite(release.url, release.label))
+                    PlatformNotices.show("无法打开发行入口。")
             }) { Text(release.label) }
         } else key(downloadKey) {
             val address = resolved[downloadKey]
@@ -1022,28 +1049,36 @@ private fun GalResourceEditionFacts(edition: GalWorkEdition) {
 }
 
 @Composable
-private fun GalTouchGalPatchVersions(game: GalOnlineGame) {
+private fun GalTouchGalPatchVersions(game: GalOnlineGame, account: Any, ownsPage: () -> Boolean) {
     val context = LocalMangaContext.current
     val openWebsite = LocalGalWebsiteOpener.current
     var showing by rememberSaveable(game.stageId) { mutableStateOf(false) }
     var attempt by remember(game.stageId) { mutableStateOf(0) }
     var patches by remember(game.stageId) { mutableStateOf<List<GalOnlineRelease>?>(null) }
     var failed by remember(game.stageId) { mutableStateOf(false) }
+    var issue by remember(game.stageId) { mutableStateOf<String?>(null) }
     LaunchedEffect(game.stageId, showing, attempt) {
         if (!showing || patches != null) return@LaunchedEffect
         failed = false
+        issue = null
         try {
-            patches = withTimeoutOrNull(13_000L) { loadGalTouchGalPatchReleases(context, game) }
+            val result = withTimeoutOrNull(13_000L) { loadGalTouchGalPatchReleases(context, game, account) }
                 ?.mapNotNull(GalOnlineRelease::forGalDevice)
+            currentCoroutineContext().ensureActive()
+            if (account !== touchGalSessionChanges.value) return@LaunchedEffect
+            patches = result
             failed = patches == null
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (_: Exception) {
+        } catch (failure: Exception) {
+            if (account !== touchGalSessionChanges.value) return@LaunchedEffect
+            issue = galSourceFailure(failure)
             failed = true
         }
     }
     MotionTextButton(onClick = { showing = !showing }) { Text(if (showing) "收起 TouchGal 补丁" else "查看 TouchGal 补丁") }
     if (!showing) return
+    issue?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
     when {
         failed -> MotionTextButton(onClick = { attempt++ }) { Text("TouchGal 补丁暂不可用 · 重试") }
         patches == null -> Text("正在读取 TouchGal 补丁…")
@@ -1051,7 +1086,8 @@ private fun GalTouchGalPatchVersions(game: GalOnlineGame) {
     }
     for (patch in patches.orEmpty()) {
         MotionTextButton(onClick = {
-            if (!openWebsite(patch.url, patch.label)) PlatformNotices.show("无法打开补丁资源页。")
+            if (showing && ownsPage() && patch in patches.orEmpty() && !openWebsite(patch.url, patch.label))
+                PlatformNotices.show("无法打开补丁资源页。")
         }) { Text(patch.label) }
         patch.edition?.let { GalResourceEditionFacts(it) }
     }

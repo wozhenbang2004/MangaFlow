@@ -3665,6 +3665,7 @@ private fun MangaFlowContent(
                                         contentTopPadding = chromePadding,
                                     ) else AccountScreen(
                                         state = displayedAccount, repository = model.repository,
+                                        access = model.services.accountRepository.access.collectAsStateWithLifecycle().value,
                                         active = rootActive && !searchVisible,
                                         backdrop = searchBackdrop, navigation = navigation,
                                         onSearch = if (desktop && !galgameNavigation && !desktopNavigationVisible) openWorkspaceSearch else null,

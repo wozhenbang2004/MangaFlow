@@ -43,6 +43,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.currentStateAsState
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.rememberHazeState
+import dev.mangaflow.account.CopySessionAccess
 import dev.mangaflow.experience.contentCachePreferences
 import dev.mangaflow.net.DownloadRoutingStore
 import dev.mangaflow.platform.LocalMangaContext
@@ -319,6 +320,9 @@ internal fun NovelWorkspace(
     val transferNotice by services.downloadNotice.collectAsState()
     val followedUpdates by services.following.collectAsState()
     val copyProfile by services.copyAccount.profile.collectAsState()
+    val copyAccess by services.copyAccount.access.collectAsState()
+    val copyVersion = services.copyAccount.sessionVersion
+    val copyUsername = copyProfile?.username
     val trackingState by tracking.state.collectAsState()
     var tabName by rememberSaveable { mutableStateOf(NovelTab.DISCOVER.name) }
     val tab = NovelTab.entries.firstOrNull { it.name == tabName } ?: NovelTab.DISCOVER
@@ -350,6 +354,8 @@ internal fun NovelWorkspace(
     var bookBack by remember(restoreEpoch) { mutableStateOf<(() -> Unit)?>(null) }
     var committedQuery by rememberSaveable { mutableStateOf(query.trim()) }
     var personalSheet by remember { mutableStateOf<NovelPersonalSheet?>(null) }
+    var wenkuShelfOwner by remember(services) { mutableStateOf<WenkuOwner?>(null) }
+    var copyShelfVersion by remember(services) { mutableStateOf<Long?>(null) }
     var bookOriginSheet by remember(restoreEpoch) { mutableStateOf<NovelPersonalSheet?>(null) }
     var discussion by remember(restoreEpoch) { mutableStateOf<NovelBook?>(null) }
     var trackingBook by remember(restoreEpoch) { mutableStateOf<NovelBook?>(null) }
@@ -566,8 +572,9 @@ internal fun NovelWorkspace(
         mutableStateOf<Result<NovelOpenedChapter>?>(readingTarget?.opened?.let { Result.success(it) })
     }
     var restartChapter by remember(readingTarget, readerRetry) { mutableStateOf(false) }
-    var remoteFavorite by remember(visit) { mutableStateOf<Boolean?>(null) }
-    var remoteFavoriteLoading by remember(visit) { mutableStateOf(false) }
+    val copyRejected = copyAccess == CopySessionAccess.REJECTED
+    var remoteFavorite by remember(visit, copyVersion, copyRejected) { mutableStateOf<Boolean?>(null) }
+    var remoteFavoriteLoading by remember(visit, copyVersion, copyRejected) { mutableStateOf(false) }
     val browseVisible = tabVisible && tab.feed != null && current == null && typedQuery == requestQuery
     val catalogueVisible = browseVisible && !readingShelf
     val showRecent by rememberUpdatedState(browseVisible && readingShelf)
@@ -653,15 +660,6 @@ internal fun NovelWorkspace(
             memory.detail = next
         }
         detailResult = result
-    }
-    LaunchedEffect(contentActive, visit, readingTarget == null) {
-        if (contentActive && readingTarget == null && currentKey?.sourceId == "copy" && copyProfile != null &&
-            remoteFavorite == null && !remoteFavoriteLoading) {
-            remoteFavoriteLoading = true
-            try {
-                remoteFavorite = novelResult { services.copyAccount.novelFavorite(currentKey.id) }.getOrNull()
-            } finally { remoteFavoriteLoading = false }
-        }
     }
     LaunchedEffect(contentActive, volumeVisit, offlineReader, chapterRetry) {
         val work = detail?.book ?: return@LaunchedEffect
@@ -1363,6 +1361,7 @@ internal fun NovelWorkspace(
                 val local = detail.book.sourceId == services.local.id
                 val failure = (detailError ?: volumeError)?.let { if (local) repairMessage(detail.book) else it }
                 val retryLabel = if (local) repairLabel(detail.book) else "重试"
+                val shownFavorite = remoteFavorite
                 NovelDetailPane(
                     detail = displayDetail, sourceCount = availableEditions.size, openVolume = volumeId, chapters = chapters,
                     editionTitles = editionTitles,
@@ -1461,16 +1460,43 @@ internal fun NovelWorkspace(
                                 services.library.setFollowing(detail.book, adding, restoreEpoch, baseline)
                         }
                     },
-                    remoteFavorite = remoteFavorite,
+                    remoteFavorite = shownFavorite,
                     remoteFavoriteLoading = remoteFavoriteLoading,
-                    onRemoteFavorite = if (detail.book.sourceId == "copy" && copyProfile != null && detail.book.remoteUuid.isNotBlank()) ({
-                        if (!remoteFavoriteLoading) {
+                    remoteFavoriteRequiresLogin = copyRejected,
+                    onRemoteFavorite = if (detail.book.sourceId == "copy" && copyUsername != null && detail.book.remoteUuid.isNotBlank()) ({
+                        val repo = services.copyAccount
+                        fun ownsFavorite() = activeNow && selection === current && reading == null &&
+                            repo.ownsShelfDisplaySession(copyUsername, copyVersion) &&
+                            route == DownloadRoutingStore.sourceRevision("copy")
+                        if (ownsFavorite() && copyRejected && repo.access.value == CopySessionAccess.REJECTED) {
+                            onOpenCopyAccount()
+                        } else if (ownsFavorite() && !copyRejected && !remoteFavoriteLoading && remoteFavorite == shownFavorite) {
+                            val known = shownFavorite
                             remoteFavoriteLoading = true
-                            runWork("拷贝收藏状态无法更新") {
+                            remoteFavorite = null
+                            scope.launch {
                                 try {
-                                    val known = remoteFavorite
-                                    remoteFavorite = if (known == null) services.copyAccount.novelFavorite(detail.book.id)
-                                        else services.copyAccount.setNovelFavorite(detail.book.id, detail.book.remoteUuid, !known)
+                                    // The first explicit action reads only. A write returns
+                                    // whether readback matched, not the new favorite value.
+                                    val result = novelResult {
+                                        check(ownsFavorite() && repo.access.value != CopySessionAccess.REJECTED)
+                                        if (known == null) repo.novelFavorite(detail.book.id)
+                                        else {
+                                            val target = !known
+                                            val confirmed = repo.setNovelFavorite(detail.book.id, detail.book.remoteUuid, target) {
+                                                withContext(Dispatchers.Main.immediate) {
+                                                    check(ownsFavorite() && repo.access.value != CopySessionAccess.REJECTED)
+                                                }
+                                            }
+                                            check(confirmed)
+                                            target
+                                        }
+                                    }
+                                    if (ownsFavorite()) {
+                                        remoteFavorite = result.getOrNull()
+                                        if (result.isFailure) problem = repo.access.value.takeIf { it.needsAttention }?.detail
+                                            ?: "未能核对拷贝云收藏，请重新查看。本机书架未更改。"
+                                    }
                                 } finally { remoteFavoriteLoading = false }
                             }
                         }
@@ -1808,24 +1834,39 @@ internal fun NovelWorkspace(
 
     when (personalSheet) {
         NovelPersonalSheet.BROWSE_ACCOUNT -> NovelSourceAccountsSheet(services.websiteAccounts,
-            onOpenWenkuShelf = { personalSheet = NovelPersonalSheet.BROWSE_WENKU }, onDismiss = ::goBack)
-        NovelPersonalSheet.BROWSE_WENKU -> NovelWenkuShelfSheet(services.websiteAccounts,
+            onOpenWenkuShelf = { owner ->
+                if (activeNow && personalSheet == NovelPersonalSheet.BROWSE_ACCOUNT && services.websiteAccounts.current(owner)) {
+                    wenkuShelfOwner = owner
+                    personalSheet = NovelPersonalSheet.BROWSE_WENKU
+                }
+            }, onDismiss = ::goBack)
+        NovelPersonalSheet.BROWSE_WENKU -> NovelWenkuShelfSheet(services.websiteAccounts, wenkuShelfOwner,
             onOpen = { personalSheet = null; bookOriginSheet = NovelPersonalSheet.BROWSE_WENKU; openBook(it) }, onDismiss = ::goBack)
         NovelPersonalSheet.TOOLS -> NovelLibraryTools(
             onSync = { personalSheet = null; onOpenLanSync() },
             onSources = { personalSheet = NovelPersonalSheet.SOURCES },
             onCopyCloud = {
-                if (copyProfile == null) { personalSheet = null; onOpenCopyAccount() }
-                else personalSheet = NovelPersonalSheet.COPY_CLOUD
+                if (copyUsername == null || copyRejected || !services.copyAccount.ownsShelfDisplaySession(copyUsername, copyVersion)) {
+                    personalSheet = null
+                    onOpenCopyAccount()
+                } else {
+                    copyShelfVersion = copyVersion
+                    personalSheet = NovelPersonalSheet.COPY_CLOUD
+                }
             },
             onStats = { personalSheet = NovelPersonalSheet.STATISTICS },
             onDismiss = { personalSheet = null },
         )
         NovelPersonalSheet.SOURCES -> NovelSourceAccountsSheet(services.websiteAccounts,
-            onOpenWenkuShelf = { personalSheet = NovelPersonalSheet.WENKU_SHELF }, onDismiss = ::goBack)
-        NovelPersonalSheet.COPY_CLOUD -> NovelCopyCloudSheet(services.copyAccount,
+            onOpenWenkuShelf = { owner ->
+                if (activeNow && personalSheet == NovelPersonalSheet.SOURCES && services.websiteAccounts.current(owner)) {
+                    wenkuShelfOwner = owner
+                    personalSheet = NovelPersonalSheet.WENKU_SHELF
+                }
+            }, onDismiss = ::goBack)
+        NovelPersonalSheet.COPY_CLOUD -> NovelCopyCloudSheet(services.copyAccount, copyShelfVersion,
             onOpen = { personalSheet = null; bookOriginSheet = NovelPersonalSheet.COPY_CLOUD; openBook(it) }, onDismiss = ::goBack)
-        NovelPersonalSheet.WENKU_SHELF -> NovelWenkuShelfSheet(services.websiteAccounts,
+        NovelPersonalSheet.WENKU_SHELF -> NovelWenkuShelfSheet(services.websiteAccounts, wenkuShelfOwner,
             onOpen = { personalSheet = null; bookOriginSheet = NovelPersonalSheet.WENKU_SHELF; openBook(it) }, onDismiss = ::goBack)
         NovelPersonalSheet.STATISTICS -> saveable.SaveableStateProvider("personal/statistics") {
             NovelStatsSheet(library, readingActivity, resumableBooks, services::label, onOpen = { book ->

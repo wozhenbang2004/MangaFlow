@@ -38,11 +38,8 @@ internal fun GalSourceCenter(
     catalogue: GalCatalogControls,
     results: GalCatalogResults,
     queryText: String,
-    touchGalConfigured: Boolean,
-    touchGalLoaded: Boolean,
-    touchGalReadFailed: Boolean,
-    onReadRetry: () -> Unit,
-    onCredentialsChanged: (Boolean) -> Unit,
+    account: TouchGalAccount,
+    ownsPage: () -> Boolean,
     onToggle: (GalSource, Boolean) -> Unit,
     onDownloads: () -> Unit,
     onTool: (GalDiscoveryTool) -> Unit,
@@ -67,8 +64,7 @@ internal fun GalSourceCenter(
     var touchGalSettings by rememberSaveable { mutableStateOf(false) }
     @Composable
     fun Authorization() {
-        GalTouchGalSettings(touchGalConfigured, touchGalLoaded, touchGalReadFailed,
-            onRetry = onReadRetry, onChanged = onCredentialsChanged)
+        GalTouchGalSettings(account = account, ownsPage = { touchGalSettings && ownsPage() })
     }
     GalPanel(if (searching) "本次搜索来源" else "目录来源", onDismiss,
         maximumWidth = if (platformKind == PlatformKind.DESKTOP) 590.dp else 620.dp) {
@@ -77,6 +73,8 @@ internal fun GalSourceCenter(
         val issuesOnly = categoryName == "issues"
         // Keep a failed row in place during a retry, even if another provider finishes first.
         val issueRows = sourceList.filter { feeds[it]?.error != null }
+        val issueWithAccount = account.needsAttention && GalSource.TOUCHGAL !in issueRows
+        val issueCount = issueRows.size + if (issueWithAccount) 1 else 0
         val sections = remember { GalSource.entries.groupBy(GalSource::kind) }
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             GalSourceChoice("全部来源", "已启用 ${enabledSources.size} / ${GalSource.entries.size}", range.all, enabled = true, modifier = Modifier.weight(1f)) {
@@ -116,24 +114,32 @@ internal fun GalSourceCenter(
         }
         FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             ManagementResultFilter("全部类型", categoryName == null, true) { categoryName = null }
-            if (issuesOnly || issueRows.isNotEmpty()) {
-                ManagementResultFilter("异常 · ${issueRows.size}", issuesOnly, true) { categoryName = "issues" }
+            if (issuesOnly || issueCount > 0) {
+                ManagementResultFilter("异常 · $issueCount", issuesOnly, true) { categoryName = "issues" }
             }
             GalSourceKind.entries.forEach { kind ->
                 ManagementResultFilter(kind.title, category == kind, true) { categoryName = kind.name }
             }
         }
         if (issuesOnly) {
-            if (issueRows.isEmpty()) {
+            if (issueCount == 0) {
                 Text(if (pending.isEmpty()) "当前范围已无异常来源。" else "其余来源仍在读取。",
                     style = MaterialTheme.typography.bodySmall)
+            }
+            if (issueWithAccount) {
+                SearchProviderLine("TouchGal", account.status, account.detail,
+                    onRetry = { touchGalSettings = !touchGalSettings },
+                    actionLabel = if (touchGalSettings) "收起" else if (account.rejected || !account.configured) "授权设置" else "详情") {
+                    Icon(Icons.Outlined.Lock, null, Modifier.size(17.dp), tint = MaterialTheme.colorScheme.error)
+                }
+                if (touchGalSettings) Authorization()
             }
             for (provider in issueRows) key(provider) {
                 val result = feeds.getValue(provider)
                 val authorize = result.needsAuthorization && provider == GalSource.TOUCHGAL
                 val status = when {
                     provider in pending -> "重试中…"
-                    authorize -> "授权待更新"
+                    authorize -> account.status
                     result.games.isNotEmpty() -> "保留 ${result.games.size} 部"
                     else -> "读取失败"
                 }
@@ -165,9 +171,7 @@ internal fun GalSourceCenter(
                 val enabled = option in enabledSources
                 val result = feeds[option]
                 val status = when {
-                    option == GalSource.TOUCHGAL && touchGalReadFailed -> "配置读取失败"
-                    option == GalSource.TOUCHGAL && !touchGalLoaded -> "正在检查授权"
-                    option == GalSource.TOUCHGAL && !touchGalConfigured -> "待授权"
+                    option == GalSource.TOUCHGAL && (!account.configured || account.rejected) -> account.status
                     !enabled -> "已停用"
                     option in results.slow -> if (result?.games.isNullOrEmpty()) "响应较慢，仍在读取" else "刷新较慢 · 保留上次结果"
                     option in pending -> if (result?.games.isNullOrEmpty()) "读取中" else "正在刷新 · 保留上次结果"
@@ -177,18 +181,18 @@ internal fun GalSourceCenter(
                     result != null && (option == GalSource.AUTHOR || option == GalSource.GALZY && queryText.isEmpty()) ->
                         "预置 · ${result.games.size} 部"
                     result != null -> "${result.games.size} 部"
-                    option == GalSource.TOUCHGAL && drafting -> "支持 3 至 100 字"
+                    option == GalSource.TOUCHGAL -> "${account.status} · 搜索 3 至 100 字"
                     !drafting && option in range.sources -> option.queryHint(queryText)
                     else -> null
                 }
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     GalSourceChoice(option.title, status, source == option && enabled, enabled = enabled, modifier = Modifier.weight(1f),
                         alignStatus = result?.error == null && status.orEmpty().length <= 10,
-                        problem = option in failed || option == GalSource.TOUCHGAL && touchGalReadFailed) {
+                        problem = option in failed || option == GalSource.TOUCHGAL && account.needsAttention) {
                         chooseScope(option.name)
                         onDismiss()
                     }
-                    if (option == GalSource.TOUCHGAL && (result?.needsAuthorization == true || !touchGalConfigured)) {
+                    if (option == GalSource.TOUCHGAL && (result?.needsAuthorization == true || !account.configured || account.rejected)) {
                         val action = if (touchGalSettings) "收起授权设置" else "TouchGal 授权设置"
                         MotionIconButton(onClick = { touchGalSettings = !touchGalSettings }, tooltip = action) {
                             Icon(Icons.Outlined.Lock, action, Modifier.size(18.dp))
@@ -210,7 +214,7 @@ internal fun GalSourceCenter(
                         if (option == GalSource.TOUCHGAL) {
                             add(ActionMenuEntry("授权设置", icon = Icons.Outlined.Lock) { touchGalSettings = !touchGalSettings })
                         }
-                        if (option != GalSource.TOUCHGAL || touchGalConfigured) {
+                        if (option != GalSource.TOUCHGAL || account.configured && !account.rejected) {
                             add(ActionMenuEntry(if (enabled) "停用" else "启用",
                                 icon = if (enabled) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility) {
                                 onToggle(option, enabled)

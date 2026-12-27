@@ -498,15 +498,34 @@ class UnifiedMangaRepository(
         }
     suspend fun sourceSettings(id: String): List<SourceSetting> = if (id == "copy") emptyList() else adapter(id).settings()
     suspend fun saveSourceSetting(id: String, key: String, value: String) { adapter(id).saveSetting(key, value); invalidatePageCache(id) }
-    suspend fun sourceAccountState(id: String): SourceAccountState = adapter(id).accountState()
+    // Serialize local session receipts and user-initiated changes for the same source.
+    // Some providers do not expose account ids, even after replacing the credential.
+    private class AccountGate {
+        val lock = Mutex()
+        val revisions = mutableMapOf<String, Long>()
+    }
+    private val accountGates = List(16) { AccountGate() }
+    private fun accountGate(id: String): AccountGate = accountGates[id.hashCode() and 15]
+
+    suspend fun sourceAccountState(id: String): SourceAccountState {
+        val gate = accountGate(id)
+        return gate.lock.withLock {
+            val current = adapter(id)
+            val receipt = current.accountState()
+            if (current !== adapter(id)) throw SourceException("来源已更新，请重新打开账号设置。")
+            receipt.copy(revision = gate.revisions[id] ?: 0L)
+        }
+    }
     suspend fun sourceLogin(id: String, user: String, password: String) = diagnostics.track(id, SourceStage.ACCOUNT) {
         commitSourceAccountChange(id) { adapter(id).login(user, password) }
+        Unit
     }
     /** Account creation does not sign in, change stored credentials or clear anonymous caches. */
     suspend fun sourceRegister(id: String, request: dev.mangaflow.data.sources.SourceRegistrationRequest) =
         diagnostics.track(id, SourceStage.ACCOUNT) { adapter(id).register(request) }
     suspend fun sourceLoginCookies(id: String, values: List<String>) = diagnostics.track(id, SourceStage.ACCOUNT) {
         commitSourceAccountChange(id) { adapter(id).loginWithCookies(values) }
+        Unit
     }
     internal suspend fun sourceWebsiteLogin(source: BodySourceInfo, account: SourceBrowserAccount,
         routeRevision: String, values: List<String>): SourceAccountState = diagnostics.track(source.id, SourceStage.ACCOUNT) {
@@ -518,15 +537,43 @@ class UnifiedMangaRepository(
             runCatching { DownloadRoutingStore.activeSourceSnapshot(source.id).mode == DownloadRouteMode.SYSTEM }
                 .getOrDefault(false)
         if (!ownsAttempt()) throw SourceException("来源或网络设置已变化，请重新打开官网登录。")
-        commitSourceAccountChange(source.id) { signedInSource.loginFromOfficialWebsite(account, values, ::ownsAttempt) }
+        val revision = commitSourceAccountChange(source.id) {
+            if (!ownsAttempt()) throw SourceException("来源或网络设置已变化，请重新打开官网登录。")
+            signedInSource.loginFromOfficialWebsite(account, values, ::ownsAttempt)
+        }
         if (!ownsAttempt()) throw CancellationException("来源或登录网络已变化。")
-        SourceAccountState(signedIn = true)
+        SourceAccountState(signedIn = true, revision = revision)
     }
 
-    suspend fun sourceLogout(id: String) = diagnostics.track(id, SourceStage.ACCOUNT) {
-        commitSourceAccountChange(id) { adapter(id).logout() }
+    internal class AccountUpdated : IllegalStateException("来源或账号已变化，请重新确认。")
+    suspend fun sourceLogout(source: BodySourceInfo, expected: SourceAccountState) =
+        diagnostics.track(source.id, SourceStage.ACCOUNT) {
+            val id = source.id
+            commitSourceAccountChange(id) {
+                val current = adapter(id)
+                val revision = accountGate(id).revisions[id] ?: 0L
+                if (revision != expected.revision || sources.none { it.id == id && it.revision == source.revision } ||
+                    current.accountState().copy(revision = revision) != expected || adapter(id) !== current) {
+                    throw AccountUpdated()
+                }
+                current.logout()
+            }
+            Unit
+        }
+
+    private suspend fun commitSourceAccountChange(id: String, action: suspend () -> Unit): Long {
+        val gate = accountGate(id)
+        return gate.lock.withLock {
+            val next = (gate.revisions[id] ?: 0L) + 1L
+            // The adapter can have committed a credential even on cancellation or a
+            // subsequent cleanup error. Invalidate earlier confirmations in all cases.
+            try { changeAndInvalidate(id, action) }
+            finally { gate.revisions[id] = next }
+            next
+        }
     }
-    private suspend fun commitSourceAccountChange(id: String, action: suspend () -> Unit) {
+
+    private suspend fun changeAndInvalidate(id: String, action: suspend () -> Unit) {
         try { action() }
         catch (committed: SourceAccountCleanupException) {
             try { invalidatePageCache(id) }

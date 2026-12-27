@@ -29,7 +29,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.DisposableEffect
@@ -335,7 +334,9 @@ internal fun GalgameWorkspace(
     val sourceWrites = remember(sourcePrefs) { Mutex() }
     var sourceName by rememberSaveable { mutableStateOf(sourcePrefs.getString("source", GalSource.KUNGAL.name)) }
     var hiddenSources by remember(sourcePrefs) { mutableStateOf(sourcePrefs.getStringSet("hidden", emptySet()).orEmpty()) }
-    val accountRevision by touchGalSessionChanges.collectAsState()
+    val touchGal = rememberTouchGalAccount()
+    // Capture a value, not a delegate that might resolve to the next account on click.
+    val accountRevision = touchGal.owner
     val searches = remember(session, accountRevision) {
         session.searches.takeIf { it.owner === accountRevision } ?: GalSearchSession(accountRevision)
     }
@@ -343,23 +344,9 @@ internal fun GalgameWorkspace(
     val input = searches.inputs.getValue(view)
     val query = if (view == GalView.DISCOVER) "" else input.term
     val onlineInput = searches.online
-    var touchGalConfigured by remember(context, accountRevision) { mutableStateOf(false) }
-    var touchGalLoaded by remember(context, accountRevision) { mutableStateOf(false) }
-    var touchGalReadFailed by remember(context) { mutableStateOf(false) }
-    var touchGalReadAttempt by remember(context) { mutableStateOf(0) }
-    // One read owner for the workspace and the authorization form. Opening the form is
-    // observational. Only a successful, explicit credential write changes the session.
-    LaunchedEffect(context, touchGalReadAttempt, accountRevision) {
-        touchGalReadFailed = false
-        try {
-            touchGalConfigured = hasGalTouchGalToken(context)
-            touchGalLoaded = true
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            touchGalReadFailed = true
-        }
-    }
+    val touchGalConfigured = touchGal.configured && !touchGal.rejected
+    val touchGalReadFailed = touchGal.failed
+    val touchGalLoaded = !touchGal.reading && !touchGalReadFailed
     val enabledSources = remember(hiddenSources, touchGalConfigured) { GalSource.entries.filter { option ->
         option.name !in hiddenSources && (option != GalSource.TOUCHGAL || touchGalConfigured)
     } }
@@ -468,6 +455,8 @@ internal fun GalgameWorkspace(
                 state.details = state.details.filterValues { it.source != GalSource.TOUCHGAL }
                 state.completed = state.completed.intersect(state.details.keys)
                 state.sourceMatches = state.sourceMatches - GalSource.TOUCHGAL
+                // The user's previous cross-site query must not run against new credentials.
+                state.findingSources = false
                 state.selectedBuilds.keys.filter { it.startsWith("${GalSource.TOUCHGAL.name}:") }.forEach {
                     state.selectedBuilds.remove(it)
                 }
@@ -1273,7 +1262,7 @@ internal fun GalgameWorkspace(
         (!discover || onlineInput.open == searching && (if (onlineInput.open) searchSource else sourceName ?: "all") == rangeName)
 
     fun sourceAllowed(source: GalSource) = source.name !in hiddenSources &&
-        (source != GalSource.TOUCHGAL || touchGalConfigured)
+        (source != GalSource.TOUCHGAL || touchGalConfigured && touchGalAccessCurrent(accountRevision))
 
     fun openStageGame(game: GalGame, launch: Boolean, tab: GalDetailTab = GalDetailTab.OVERVIEW) {
         if (!ownsRows()) return
@@ -1530,11 +1519,30 @@ internal fun GalgameWorkspace(
                 }
                 val tabUiState = rememberSaveableStateHolder()
                 CompositionLocalProvider(websiteOpener) {
+                    val chosenSource = (visit.state.choice ?: online).source
+                    val detailActive = active && !storageOpen && gameSurface == null && editor == null && launchIssue == null &&
+                        website == null && !downloadQueueOpen && !runtimePanelOpen && !appPickerOpen &&
+                        windowsEntryChoice == null && !working
+                    if (chosenSource == GalSource.TOUCHGAL && !touchGalConfigured) {
+                        if (!detailActive) return@CompositionLocalProvider
+                        val record = visit.state.record
+                        GalPanel("TouchGal 授权", onDismiss = {
+                            if (detailHistory.lastOrNull() === visit && !record.saving) {
+                                record.draft?.takeIf { record.changed }?.let { session.detachedRecords[it.gameId] = record }
+                                closeDetail(visit)
+                            }
+                        }, dismissEnabled = !record.saving) {
+                            if (record.changed) Text("未提交的游玩记录会保留，可回游戏库继续编辑。")
+                            GalTouchGalSettings(enabled = active && !record.saving, account = touchGal,
+                                ownsPage = { detailHistory.lastOrNull() === visit && workspaceActive && !record.saving })
+                        }
+                        return@CompositionLocalProvider
+                    }
                     GalOnlinePanel(online, visit.openingTab, catalogOrigins, enabledSources, library, library.loaded && !library.unreadable,
+                        account = accountRevision,
                         checks = installationChecks, lookup = lookup, preferredVersion = visit.preferredVersion,
                         ownsVisit = { detailHistory.lastOrNull() === visit && session.credentials === touchGalSessionChanges.value },
-                        active = active && !storageOpen && gameSurface == null && editor == null && launchIssue == null && website == null &&
-                            !downloadQueueOpen && !runtimePanelOpen && !appPickerOpen && windowsEntryChoice == null && !working,
+                        active = detailActive,
                         state = tabUiState, visitState = visit.state, modifier = routeArrival,
                         onDismiss = { closeDetail(visit) }, onOpen = ::openSourcePage,
                         onRelatedWork = ::openRelatedDetail,
@@ -1652,13 +1660,13 @@ internal fun GalgameWorkspace(
     val sourcePickerState = rememberSaveableStateHolder()
     if (showSourcePicker) sourcePickerState.SaveableStateProvider("providers") {
         CompositionLocalProvider(websiteOpener) {
-            GalSourceCenter(catalogue, results, queryText, touchGalConfigured, touchGalLoaded, touchGalReadFailed,
-                onReadRetry = { touchGalReadAttempt++ },
-                onCredentialsChanged = { configured ->
-                    touchGalConfigured = configured
-                    if (!configured) clearDisabledSource(GalSource.TOUCHGAL)
-                },
-                onToggle = { option, enabled ->
+            GalSourceCenter(catalogue, results, queryText, touchGal,
+                ownsPage = { sourcePickerOpen && workspaceActive && detailHistory.isEmpty() && website == null &&
+                    discoveryTool == null && !downloadQueueOpen && !working },
+                onToggle = toggle@{ option, enabled ->
+                    if (!sourcePickerOpen || !workspaceActive || touchGalSessionChanges.value !== accountRevision ||
+                        enabled != sourceAllowed(option) ||
+                        option == GalSource.TOUCHGAL && !touchGalAccessCurrent(accountRevision)) return@toggle
                     val next = if (enabled) hiddenSources + option.name else hiddenSources - option.name
                     hiddenSources = next
                     if (enabled) clearDisabledSource(option)

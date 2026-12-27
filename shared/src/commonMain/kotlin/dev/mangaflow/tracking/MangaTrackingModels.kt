@@ -19,7 +19,14 @@ data class MangaTrackingAccount(
     val provider: MangaTrackingProvider,
     val ownerId: String,
     val displayName: String,
+    /** Process-only generation. Reauthorizing the same owner invalidates pending actions. */
+    val generation: Long = 0L,
 )
+
+internal enum class TrackingAccess(val label: String, val needsAttention: Boolean = false) {
+    SAVED("已保存，待核验"), VERIFIED("已核验身份"), REJECTED("需要重新授权", true),
+    MISMATCH("身份不符", true),
+}
 
 data class MangaTrackingProgress(
     val status: MangaTrackingStatus? = null,

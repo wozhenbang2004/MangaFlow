@@ -3,8 +3,6 @@ package dev.mangaflow.ui
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -58,9 +56,6 @@ import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionCheckOption
 import dev.mangaflow.ui.motion.MotionBusyIndicator
 import dev.mangaflow.ui.motion.MotionTextButton
-import dev.mangaflow.ui.motion.MotionTabs
-import dev.mangaflow.ui.motion.MotionTabTreatment
-import dev.mangaflow.ui.motion.motionInputGate
 import dev.mangaflow.ui.platform.reviewedWebsite
 import dev.mangaflow.ui.platform.sourceWebsiteLoginSupported
 import kotlinx.coroutines.CancellationException
@@ -83,6 +78,7 @@ internal fun sourceAuthorizationFailure(
     val summary = sourceFailureSummary(SourceStage.ACCOUNT, failure)
     val retry = if (delay == null) "请稍后重试。" else "建议在 $delay 秒后重试。"
     return when {
+        failure is UnifiedMangaRepository.AccountUpdated -> "来源或账号已变化。未执行退出，请核对当前账号。"
         failure is SourceAccountCleanupException -> summary.message
         status == 209 || status == 210 -> "站点要求额外确认（$status），请查看原站提示。"
         status == 503 -> "站点繁忙。$retry"
@@ -152,6 +148,8 @@ internal fun SourceAccountControls(
     var password by remember { mutableStateOf("") }
     var values by remember { mutableStateOf<List<String>>(emptyList()) }
     var invalidValues by remember { mutableStateOf(emptySet<Int>()) }
+    var leaving by remember { mutableStateOf<Pair<SourceAccountAction, SourceAccountState>?>(null) }
+    LaunchedEffect(account, active, enabled) { leaving = null }
     var needsLogin by remember { mutableStateOf(false) }
     var cookieMode by remember { mutableStateOf(!capabilities.passwordLogin) }
     var registerStage by remember { mutableIntStateOf(0) }
@@ -179,6 +177,7 @@ internal fun SourceAccountControls(
         registerIssue = null
     }
     fun cancel() {
+        leaving = null
         clearInput()
         if (cancelling) return
         val stopped = job ?: return
@@ -270,6 +269,7 @@ internal fun SourceAccountControls(
         }
     }
     fun selectPanel(next: SourceAccountPanel) {
+        leaving = null
         clearInput(); notice = null
         expanded = !expanded || panel != next
         panel = next
@@ -288,6 +288,7 @@ internal fun SourceAccountControls(
     }
     fun operate(operation: SourceAccountAction, action: suspend () -> Unit) {
         if (running || !enabled || !present || !active) return
+        leaving = null
         activeAction = operation; running = true; currentBusy(true); notice = null
         val expected = ++generation
         val pending = scope.launch(start = CoroutineStart.LAZY) {
@@ -387,7 +388,11 @@ internal fun SourceAccountControls(
                 if (canLogin) MotionTextButton(onClick = { selectPanel(SourceAccountPanel.LOGIN) }, enabled = enabled) {
                     Text(if (expanded) "收起" else "重新登录", fontSize = 12.sp)
                 }
-                MotionTextButton(onClick = { operate(SourceAccountAction.LOGOUT) { repository.sourceLogout(source.id) } }, enabled = enabled) {
+                MotionTextButton(onClick = {
+                    clearInput()
+                    expanded = false
+                    leaving = SourceAccountAction.LOGOUT to account
+                }, enabled = enabled) {
                     Text("退出", fontSize = 12.sp)
                 }
             } else if (expanded) {
@@ -422,14 +427,9 @@ internal fun SourceAccountControls(
                     SourceAccountPanel.REGISTER -> "注册"
                 }
             }
-            if (localPanels.size > 1) MotionTabs(
-                selected = localPanels.indexOf(panel).coerceAtLeast(0),
-                labels = panelLabels,
+            if (localPanels.size > 1) CollectionTabs(panelLabels, if (expanded) localPanels.indexOf(panel) else -1,
                 onSelect = { if (enabled && (!expanded || panel != localPanels[it])) selectPanel(localPanels[it]) },
-                modifier = Modifier.fillMaxWidth().motionInputGate(enabled),
-                controlHeight = 44.dp, treatment = MotionTabTreatment.Soft,
-                selectionVisible = expanded,
-            )
+                modifier = Modifier.fillMaxWidth(), enabled = enabled)
             else if (localPanels.size == 1 && !expanded) MotionTextButton(
                 onClick = { selectPanel(localPanels.single()) }, enabled = enabled,
                 modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
@@ -439,7 +439,7 @@ internal fun SourceAccountControls(
             }
             val hasWebActions = (!canLogin && web != null) ||
                 capabilities.registrationFields.isEmpty() && (web?.registerUrl != null || web?.registrationHelpUrl != null)
-            if (hasWebActions || account.hasCredentials) Row(Modifier.horizontalScroll(rememberScrollState()),
+            if (hasWebActions || account.hasCredentials) FlowRow(Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 if (!canLogin && web != null) MotionTextButton(onClick = { openWebsite(web.loginUrl) }, enabled = enabled,
                     colors = ButtonDefaults.textButtonColors(contentColor = colors.onSurface)) {
@@ -454,10 +454,27 @@ internal fun SourceAccountControls(
                             colors = ButtonDefaults.textButtonColors(contentColor = colors.onSurface)) { Text("注册说明", fontSize = 12.sp) }
                     }
                 }
-                if (account.hasCredentials) MotionTextButton(onClick = { operate(SourceAccountAction.CLEAR) { repository.sourceLogout(source.id) } }, enabled = enabled,
+                if (account.hasCredentials) MotionTextButton(onClick = {
+                    clearInput()
+                    expanded = false
+                    leaving = SourceAccountAction.CLEAR to account
+                }, enabled = enabled,
                     colors = ButtonDefaults.textButtonColors(contentColor = colors.onSurfaceVariant)) {
                     Text("清除凭据", fontSize = 12.sp)
                 }
+            }
+        }
+        val requested = leaving?.takeIf { it.second == account }?.first
+        if (requested != null && !running && enabled && active) {
+            val clearing = requested == SourceAccountAction.CLEAR
+            Text(if (clearing) "清除「${source.name}」的本机凭据？下次使用时需要重新登录。"
+                else "退出「${source.name}」？本机书架、下载和阅读进度会保留。",
+                style = MaterialTheme.typography.bodyMedium, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+            FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                MotionTextButton(onClick = { leaving = null }) { Text("取消") }
+                MotionTextButton(onClick = {
+                    if (leaving == (requested to account)) operate(requested) { repository.sourceLogout(source, account) }
+                }) { Text(if (clearing) "确认清除" else "确认退出", color = colors.error) }
             }
         }
         val feedback = if (running) PreferenceNotice(
@@ -468,10 +485,9 @@ internal fun SourceAccountControls(
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 val registerMode = !account.signedIn && panel == SourceAccountPanel.REGISTER
                 if (!registerMode && capabilities.passwordLogin && capabilities.cookieFields.isNotEmpty()) {
-                    MotionTabs(if (cookieMode) 1 else 0, listOf("账号密码", capabilities.credentialLabel),
+                    CollectionTabs(listOf("账号密码", capabilities.credentialLabel), if (cookieMode) 1 else 0,
                         onSelect = { if (enabled && !running) selectLoginMethod(it == 1) },
-                        modifier = Modifier.fillMaxWidth().motionInputGate(enabled && !running),
-                        treatment = MotionTabTreatment.Underline, controlHeight = 44.dp)
+                        modifier = Modifier.fillMaxWidth(), enabled = enabled && !running)
                 }
                 val credentialMode = capabilities.cookieFields.isNotEmpty() && (!capabilities.passwordLogin || cookieMode)
                 if (registerMode && capabilities.registrationFields.isNotEmpty()) {
@@ -491,7 +507,7 @@ internal fun SourceAccountControls(
                         if (field.choices.isNotEmpty()) {
                             Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
                                 Text(field.title, fontSize = 11.sp, color = colors.onSurfaceVariant)
-                                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                                     field.choices.forEach { choice ->
                                         SourceAccountChoice(choice.title, value.ifBlank { "bot" } == choice.id,
                                             enabled && !running) {
@@ -556,7 +572,7 @@ internal fun SourceAccountControls(
                     }
                 } else if (credentialMode) {
                     web?.let { links ->
-                        Row(Modifier.horizontalScroll(rememberScrollState())) {
+                        FlowRow(Modifier.fillMaxWidth()) {
                             MotionTextButton(onClick = { openWebsite(links.loginUrl) }, enabled = enabled && !running) {
                                 Text("网页登录", fontSize = 12.sp)
                             }

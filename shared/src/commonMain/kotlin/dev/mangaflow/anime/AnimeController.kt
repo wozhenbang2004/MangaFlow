@@ -241,7 +241,9 @@ class AnimeController(private val context: PlatformContext, private val scope: C
     private val trackingWebsiteLock = StorageLock()
     private var trackingWebsiteAttempt: TrackingWebsiteAttempt? = null
 
-    private class TrackingWebsiteAttempt(val authorization: MangaTrackingAuthorization, val providerId: String) {
+    private var accountReadGeneration = 0L
+    private class TrackingWebsiteAttempt(val authorization: MangaTrackingAuthorization, val providerId: String,
+        val expected: AnimeTrackingAccount?, val allowSwitch: Boolean) {
         var accepted = false
     }
     private val library = AnimeLibraryStore.get(context)
@@ -787,7 +789,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
     private data class PlaybackIntentTiming(val subjectId: String, val episodeId: String, val startedAt: Long,
         val exactSavedPosition: Boolean = false, val resumeCheckpoint: AnimeWatchProgress? = null,
         val fromBeginning: Boolean = false)
-    private data class ReviewContext(val detail: AnimeDetail, val remote: AnimeTrackingSnapshot, val restoreEpoch: Long)
+    private data class ReviewContext(val detail: AnimeDetail, val remote: AnimeTrackingSnapshot, val restoreEpoch: Long,
+        val account: AnimeTrackingAccount)
 
     internal val cloud = CloudMedia.get(context)
     private val driveSearch = MutableStateFlow<Pair<String, kotlinx.coroutines.flow.StateFlow<SearchSnapshot>>?>(null)
@@ -10087,8 +10090,9 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         else -> false
     }
 
-    internal fun beginTrackingWebsite(providerId: String, registering: Boolean = false): MangaTrackingAuthorization? {
-        if (mutableState.value.syncing) return null
+    internal fun beginTrackingWebsite(providerId: String, registering: Boolean = false, allowSwitch: Boolean = false): MangaTrackingAuthorization? {
+        val current = mutableState.value
+        if (current.syncing || !current.trackingAccountsLoaded) return null
         val provider = when (providerId) {
             BANGUMI_PROVIDER -> MangaTrackingProvider.BANGUMI
             ANILIST_PROVIDER -> MangaTrackingProvider.ANILIST
@@ -10100,7 +10104,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             return null
         }
         synchronized(trackingWebsiteLock) {
-            trackingWebsiteAttempt = TrackingWebsiteAttempt(authorization, providerId)
+            trackingWebsiteAttempt = TrackingWebsiteAttempt(authorization, providerId,
+                current.accounts.firstOrNull { it.providerId == providerId }, allowSwitch)
         }
         mutableState.update { it.copy(notice = null) }
         return authorization
@@ -10129,69 +10134,152 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             current.accepted = true
             current
         } ?: return
-        verifyTrackingAccount(attempt.providerId, token, attempt)
+        verifyTrackingAccount(attempt.providerId, token, attempt.expected, attempt.allowSwitch, attempt)
     }
 
-    fun connectTracking(providerId: String, token: String) {
-        if (mutableState.value.syncing) return
+    private fun beginTrackingTask(provider: String, task: AnimeTrackingTask) {
+        mutableState.update { state ->
+            val health = state.trackingHealth[provider] ?: AnimeTrackingHealth()
+            state.copy(syncing = true, notice = null, trackingProvider = provider, trackingTask = task,
+                trackingHealth = state.trackingHealth + (provider to health.copy(message = null)))
+        }
+    }
+
+    private fun finishTrackingTask() {
+        mutableState.update { it.copy(syncing = false, trackingTask = null, trackingProvider = null) }
+    }
+
+    private fun trackingNotice(provider: String, message: String, access: AnimeTrackingAccess? = null) {
+        mutableState.update { state ->
+            val previous = state.trackingHealth[provider] ?: AnimeTrackingHealth()
+            val next = previous.copy(access = access ?: previous.access, message = message,
+                checkedAt = if (access == AnimeTrackingAccess.CHECKED) wallTimeMillis() else previous.checkedAt)
+            state.copy(trackingHealth = state.trackingHealth + (provider to next), notice = message,
+                reviews = if (access?.blocksReview != true) state.reviews else state.reviews.map {
+                    if (it.providerId == provider) it.copy(needsRecheck = true) else it
+                })
+        }
+    }
+
+    internal fun connectTracking(providerId: String, token: String, expected: AnimeTrackingAccount?, allowSwitch: Boolean) {
+        val current = mutableState.value
+        if (current.syncing || !current.trackingAccountsLoaded ||
+            current.accounts.firstOrNull { it.providerId == providerId } != expected) return
         synchronized(trackingWebsiteLock) { trackingWebsiteAttempt = null }
-        verifyTrackingAccount(providerId, token)
+        verifyTrackingAccount(providerId, token, expected, allowSwitch)
     }
 
-    private fun verifyTrackingAccount(providerId: String, token: String, attempt: TrackingWebsiteAttempt? = null) {
-        mutableState.update { it.copy(syncing = true, notice = null) }
+    private fun verifyTrackingAccount(providerId: String, token: String, expected: AnimeTrackingAccount?,
+        allowSwitch: Boolean, attempt: TrackingWebsiteAttempt? = null) {
+        beginTrackingTask(providerId, AnimeTrackingTask.CONNECT)
         scope.launch {
             val verification = currentCoroutineContext()
             try {
-                val account = if (attempt == null) tracking.connect(providerId, token) else tracking.connect(providerId, token) { commit ->
+                tracking.connect(providerId, token, expected, allowSwitch) { commit ->
                     synchronized(trackingWebsiteLock) {
                         verification.ensureActive()
-                        if (trackingWebsiteAttempt !== attempt) throw CancellationException("Website authorization replaced")
+                        check(trackingWebsiteAttempt === attempt && (attempt == null || attempt.authorization.isCurrent()))
                         commit()
                     }
                 }
                 clearProviderReviews(providerId)
                 refreshAccounts()
-                notice("已连接 " + account.displayName.ifBlank { account.ownerId } + "。在番剧详情中核对进度后再同步。")
+                trackingNotice(providerId, "账号身份已核实。追番进度需在作品详情中单独确认。", AnimeTrackingAccess.CHECKED)
             } catch (cancel: CancellationException) { throw cancel }
-            catch (failure: Exception) { notice(failure.message ?: "账号连接失败，原账号未替换。") }
-            finally {
+            catch (failure: Exception) {
+                val issue = if (attempt != null && !attempt.authorization.isCurrent()) "登录已过期，请重新授权。"
+                    else failure.trackingFailureMessage(connecting = true)
+                trackingNotice(providerId, issue + if (expected != null) " 已保存的账号未更改。" else "")
+            } finally {
                 synchronized(trackingWebsiteLock) { if (trackingWebsiteAttempt === attempt) trackingWebsiteAttempt = null }
-                mutableState.update { it.copy(syncing = false) }
+                finishTrackingTask()
             }
         }
     }
 
-    fun disconnectTracking(providerId: String) {
-        if (mutableState.value.syncing) return
-        synchronized(trackingWebsiteLock) { trackingWebsiteAttempt = null }
-        mutableState.update { it.copy(syncing = true, notice = null) }
+    internal fun checkTrackingAccount(expected: AnimeTrackingAccount) {
+        if (mutableState.value.syncing || !tracking.matches(expected)) return
+        val provider = expected.providerId
+        beginTrackingTask(provider, AnimeTrackingTask.CHECK)
         scope.launch {
             try {
-                library.awaitReady()
-                withContext(Dispatchers.IO) { tracking.disconnect(providerId) }
+                tracking.checkIdentity(expected)
+                if (tracking.matches(expected)) trackingNotice(provider, "身份已核实，本次没有读写追番进度。", AnimeTrackingAccess.CHECKED)
+            } catch (cancel: CancellationException) { throw cancel }
+            catch (failure: Exception) {
+                if (tracking.matches(expected)) trackingNotice(provider, failure.trackingFailureMessage(),
+                    failure.trackingFailureAccess() ?: AnimeTrackingAccess.RETRY)
+            } finally { finishTrackingTask() }
+        }
+    }
+
+    internal fun disconnectTracking(expected: AnimeTrackingAccount) {
+        if (mutableState.value.syncing || !tracking.matches(expected)) return
+        val providerId = expected.providerId
+        synchronized(trackingWebsiteLock) { trackingWebsiteAttempt = null }
+        beginTrackingTask(providerId, AnimeTrackingTask.DISCONNECT)
+        scope.launch {
+            try {
+                // The secret store is independent of the library. A local read failure
+                // must not trap a credential on this device.
+                withContext(Dispatchers.IO) { tracking.disconnect(expected) }
                 clearProviderReviews(providerId)
                 refreshAccounts()
-                notice("账号已断开，本地追番和播放进度保留。")
+                trackingNotice(providerId, "已断开本机授权，追番和观看记录保留。")
             } catch (cancel: CancellationException) { throw cancel }
-            catch (failure: Exception) { notice(failure.message ?: "账号尚未断开，请重试。") }
-            finally { mutableState.update { it.copy(syncing = false) } }
+            catch (_: Exception) { trackingNotice(providerId, "无法删除本机授权，请解锁设备后重试。") }
+            finally { finishTrackingTask() }
+        }
+    }
+
+    internal fun retryTrackingStorage(provider: String) {
+        if (mutableState.value.syncing || provider !in tracking.providerIds) return
+        beginTrackingTask(provider, AnimeTrackingTask.READ)
+        scope.launch {
+            try { refreshAccounts() }
+            finally { finishTrackingTask() }
         }
     }
 
     private suspend fun refreshAccounts() {
+        val generation = ++accountReadGeneration
         val (accounts, problems) = withContext(Dispatchers.IO) {
             tracking.providerIds.mapNotNull(tracking::account) to
-                tracking.providerIds.mapNotNull(tracking::credentialError)
+                tracking.providerIds.associateWith(tracking::credentialError)
         }
-        mutableState.update { it.copy(accounts = accounts,
-            notice = problems.firstOrNull() ?: it.notice) }
+        if (accountReadGeneration != generation) return
+        mutableState.update { state ->
+            val health = tracking.providerIds.associateWith { provider ->
+                val account = accounts.firstOrNull { it.providerId == provider }
+                when {
+                    problems[provider] != null -> AnimeTrackingHealth(AnimeTrackingAccess.UNREADABLE,
+                        message = "请解锁设备后重读本机授权。原凭据未删除。")
+                    account == null -> AnimeTrackingHealth()
+                    account in state.accounts -> state.trackingHealth[provider] ?: AnimeTrackingHealth(AnimeTrackingAccess.SAVED)
+                    else -> AnimeTrackingHealth(AnimeTrackingAccess.SAVED)
+                }
+            }
+            state.copy(accounts = accounts, trackingAccountsLoaded = true, trackingHealth = health)
+        }
     }
 
     private fun clearProviderReviews(providerId: String) {
         val ids = mutableState.value.reviews.filter { it.providerId == providerId }.map { it.id }.toSet()
         ids.forEach(reviewSnapshots::remove)
         mutableState.update { it.copy(reviews = it.reviews.filterNot { review -> review.id in ids }) }
+    }
+
+    private fun markReviewStale(id: String, reason: String? = null) {
+        mutableState.update { state -> state.copy(reviews = state.reviews.map {
+            if (it.id == id) it.copy(needsRecheck = true, recheckReason = reason) else it
+        }) }
+    }
+
+    internal fun reviewSubject(review: AnimeTrackingReview): AnimeSubject? {
+        val saved = reviewSnapshots[review.id] ?: return null
+        if (saved.restoreEpoch != library.state.value.restoreEpoch || !tracking.matches(saved.account) ||
+            review !in mutableState.value.reviews || saved.remote.remoteSubjectId != review.remoteSubjectId) return null
+        return saved.detail.subject.takeIf { it.id == review.subjectId && saved.remote.providerId == review.providerId }
     }
 
     fun reviewTracking(providerId: String, remoteSubjectId: String? = null) {
@@ -10205,19 +10293,29 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         val owner = detailGeneration
         val account = mutableState.value.accounts.firstOrNull { it.providerId == providerId }
             ?: run { notice("请先连接这个追番账号。"); return }
-        mutableState.update { it.copy(syncing = true, notice = null) }
+        if (!tracking.matches(account) || mutableState.value.trackingHealth[providerId]?.access?.blocksReview == true) {
+            notice("请先在追番账号中核实当前授权。")
+            return
+        }
+        val expectedEpoch = library.state.value.restoreEpoch
+        val previous = mutableState.value.reviews.firstOrNull {
+            it.subjectId == detail.subject.id && it.providerId == providerId
+        }
+        beginTrackingTask(providerId, AnimeTrackingTask.REVIEW)
         scope.launch {
+            var readingTracking = false
             try {
                 library.awaitReady()
                 val inspectedStore = library.state.value
                 val inspectedLocal = inspectedStore.entries[detail.subject.id] ?: AnimeLibraryEntry(detail.subject)
                 val inspectedReference = supplementarySubject(detail)
                 fun currentReview() = currentDetail(owner, detail.subject.id) &&
+                    inspectedStore.restoreEpoch == expectedEpoch &&
                     library.state.value.restoreEpoch == inspectedStore.restoreEpoch &&
                     (library.state.value.entries[detail.subject.id]?.revision ?: 0L) == inspectedLocal.revision &&
                     mutableState.value.detail?.episodes == detail.episodes &&
                     mutableState.value.detail?.let(::supplementarySubject)?.id == inspectedReference?.id &&
-                    tracking.account(providerId)?.ownerId == account.ownerId
+                    tracking.matches(account)
                 check(currentReview()) { "作品或本地记录已变化，请重新核对追番进度。" }
                 val reviewedDetail = if (detail.subject.canonicalDoubanId() != null) {
                     check(providerId == "anime-bangumi") { "豆瓣条目的跨平台进度仍需独立核对；当前可同步已确认的 Bangumi 正片记录。" }
@@ -10239,30 +10337,46 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                     check(mapped.map { it.metadataEpisodeId }.distinct().size == mapped.size) { "远端剧集对应不唯一，请重新核对。" }
                     detail.copy(episodes = detail.episodes.filterNot { it.kind == AnimeEpisodeKind.MAIN } + mapped)
                 } else detail
-                val remoteId = remoteSubjectId?.trim()?.takeIf { it.isNotEmpty() }
-                    ?: library.trackingTarget(detail.subject.id, providerId, account.ownerId)
-                    ?: (if (providerId == "anime-bangumi") detail.subject.externalIds["bangumi"]
-                        ?: detail.subject.id.removePrefix("bangumi:").takeIf { value -> value.isNotBlank() && value.all(Char::isDigit) } else null)
-                    ?: error("请填写这个平台的番剧 ID，并确认对应的是同一季。")
-                require(remoteId.isNotBlank() && remoteId.all(Char::isDigit)) { "番剧 ID 应为该平台的数字 ID。" }
-                if (detail.subject.canonicalDoubanId() != null) check(remoteId == supplementarySubject(detail)?.canonicalBangumiId()?.toString()) {
-                    "同步目标与已确认的本季资料不同，请先更正资料关联。"
+                val requested = remoteSubjectId?.trim()?.takeIf { it.isNotEmpty() }
+                val remoteId = if (providerId == BANGUMI_PROVIDER) {
+                    val target = (detail.subject.canonicalBangumiId() ?: inspectedReference?.canonicalBangumiId())
+                        ?.toString() ?: error("尚未确认 Bangumi 本季条目，请先更正资料关联。")
+                    check(requested == null || requested == target) { "本季资料关联已变化，请从作品详情重新核对。" }
+                    target
+                } else {
+                    val target = requested ?: library.trackingTarget(detail.subject.id, providerId, account.ownerId)
+                        ?: error("请填写这个平台的番剧 ID，并确认对应的是同一季。")
+                    target.toIntOrNull()?.takeIf { it > 0 && target.all(Char::isDigit) }?.toString()
+                        ?: error("番剧 ID 应为该平台的正整数 ID。")
                 }
-                val remote = tracking.read(providerId, remoteId)
+                check(currentReview()) { "作品或本机记录已变化，请重新核对。" }
+                readingTracking = true
+                val remote = tracking.read(account, remoteId)
+                readingTracking = false
                 check(currentReview()) { "资料关联或本地记录已变化，未应用旧的远端结果，请重新核对。" }
-                check(tracking.account(providerId)?.ownerId == remote.ownerId && remote.ownerId == account.ownerId) {
+                check(tracking.matches(account) && remote.ownerId == account.ownerId) {
                     "追番账号已经变化，请重新核对。"
                 }
                 library.setTrackingTarget(detail.subject.id, providerId, account.ownerId, remoteId, isCurrent = ::currentReview)
                 check(currentReview()) { "资料关联或本地记录已变化，请重新核对。" }
-                installReview(reviewedDetail, remote, inspectedLocal, inspectedStore.restoreEpoch)
+                installReview(reviewedDetail, remote, inspectedLocal, inspectedStore.restoreEpoch, account)
             } catch (cancel: CancellationException) { throw cancel }
-            catch (failure: Exception) { notice(failure.message ?: "远端进度读取失败，现有记录和差异保留。") }
-            finally { mutableState.update { it.copy(syncing = false) } }
+            catch (failure: Exception) {
+                if (tracking.matches(account) && library.state.value.restoreEpoch == expectedEpoch) {
+                    val message = if (readingTracking) failure.trackingFailureMessage()
+                        else failure.message ?: "未能读取远端进度，本机记录保留。"
+                    previous?.let { markReviewStale(it.id, message) }
+                    val access = if (readingTracking) failure.trackingFailureAccess() else null
+                    if (currentDetail(owner, detail.subject.id) || access?.blocksReview == true)
+                        trackingNotice(providerId, message, access)
+                }
+            }
+            finally { finishTrackingTask() }
         }
     }
 
-    private fun installReview(detail: AnimeDetail, remote: AnimeTrackingSnapshot, local: AnimeLibraryEntry, epoch: Long) {
+    private fun installReview(detail: AnimeDetail, remote: AnimeTrackingSnapshot, local: AnimeLibraryEntry, epoch: Long,
+        account: AnimeTrackingAccount) {
         val localNumbers = mainNumbers(detail, local.completedEpisodeIds)
         val localStatus = local.status.takeIf { local.followed }
         val previousIds = mutableState.value.reviews.filter {
@@ -10272,10 +10386,11 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         val review = AnimeTrackingReview(randomUuid(), detail.subject.id, detail.subject.title, remote.providerId,
             localStatus, remote.status, localNumbers, remote.completedNumbers, remote.remoteSubjectId, local.revision)
         val same = localStatus == remote.status && localNumbers == remote.completedNumbers
-        if (!same) reviewSnapshots[review.id] = ReviewContext(detail, remote, epoch)
+        if (!same) reviewSnapshots[review.id] = ReviewContext(detail, remote, epoch, account)
         mutableState.update { it.copy(reviews = it.reviews.filterNot { row -> row.id in previousIds } +
             if (same) emptyList() else listOf(review)) }
-        notice(if (same) "这个平台的追番状态与正片已看记录一致。秒级续播仍由本机保存。" else "发现差异，请分别选择追番状态和已看集数。")
+        trackingNotice(remote.providerId, if (same) "追番状态与正片已看记录一致。秒级续播仍由本机保存。"
+            else "发现差异，请分别选择追番状态和已看集数。", AnimeTrackingAccess.CHECKED)
     }
 
     fun applyReview(reviewId: String, statusChoice: AnimeSyncChoice, episodesChoice: AnimeSyncChoice, publish: Boolean = false) {
@@ -10283,14 +10398,28 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         val review = mutableState.value.reviews.firstOrNull { it.id == reviewId } ?: return
         val inspected = reviewSnapshots[reviewId] ?: return
         if (statusChoice == AnimeSyncChoice.MERGE) { notice("追番状态请选择本机或远端。"); return }
-        mutableState.update { it.copy(syncing = true, notice = null) }
+        fun currentReview(): Boolean {
+            val snapshot = library.state.value
+            return !review.needsRecheck && !snapshot.readUnavailable && snapshot.restoreEpoch == inspected.restoreEpoch &&
+                (snapshot.entries[review.subjectId]?.revision ?: 0L) == review.localRevision &&
+                tracking.matches(inspected.account) && review in mutableState.value.reviews &&
+                mutableState.value.trackingHealth[review.providerId]?.access?.blocksReview != true &&
+                library.trackingTarget(review.subjectId, review.providerId, inspected.remote.ownerId) == review.remoteSubjectId
+        }
+        if (!currentReview()) {
+            markReviewStale(reviewId)
+            notice("账号、作品或本机记录已变化，请重新核对后再应用。")
+            return
+        }
+        beginTrackingTask(review.providerId, if (publish) AnimeTrackingTask.WRITE else AnimeTrackingTask.APPLY)
         scope.launch {
+            var writing = false
             try {
                 library.awaitReady()
                 val before = library.state.value.entries[review.subjectId] ?: AnimeLibraryEntry(inspected.detail.subject)
                 check(library.state.value.restoreEpoch == inspected.restoreEpoch) { "本地记录已恢复，请重新核对差异。" }
                 check(before.revision == review.localRevision) { "本地记录已变化，请重新核对，尚未应用旧选择。" }
-                check(tracking.account(review.providerId)?.ownerId == inspected.remote.ownerId) {
+                check(currentReview()) {
                     "账号已变化，请重新核对。"
                 }
                 val nextStatus = if (statusChoice == AnimeSyncChoice.REMOTE) review.remoteStatus else review.localStatus
@@ -10306,18 +10435,25 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                 }.toSet()
                 val mainIds = main.map { it.id }.toSet()
                 // Remote writes are never hidden behind a local apply. Each provider revalidates its revision.
-                val receipt = if (publish) tracking.write(inspected.remote, nextStatus, numbers) else null
+                writing = publish
+                val receipt = if (publish) tracking.write(inspected.remote, nextStatus, numbers, ::currentReview) else null
+                writing = false
                 if (receipt != null) {
                     check(receipt.ownerId == inspected.remote.ownerId && receipt.remoteSubjectId == inspected.remote.remoteSubjectId) {
                         "远端返回的账号或番剧身份变化，请重新核对。"
                     }
                 }
                 try {
-                    library.edit(inspected.detail.subject, expectedRevision = review.localRevision) {
-                        check(library.state.value.restoreEpoch == inspected.restoreEpoch) { "本地记录已恢复，未覆盖新的进度。" }
-                        it.copy(followed = nextStatus != null, status = nextStatus ?: it.status,
-                            completedEpisodeIds = (it.completedEpisodeIds - mainIds) + selected)
+                    check(currentReview()) { "本机记录已变化，未覆盖新的进度。" }
+                    if (nextStatus != review.localStatus || numbers != review.localNumbers) {
+                        library.edit(inspected.detail.subject, expectedRevision = review.localRevision) {
+                            check(currentReview()) { "账号或本机记录已变化，未覆盖新的进度。" }
+                            it.copy(followed = nextStatus != null, status = nextStatus ?: it.status,
+                                completedEpisodeIds = (it.completedEpisodeIds - mainIds) + selected)
+                        }
                     }
+                } catch (cancel: CancellationException) {
+                    throw cancel
                 } catch (failure: Exception) {
                     if (receipt != null) throw IllegalStateException(
                         "远端已保存；本地应用失败，原本地记录保留。请重新核对差异。", failure)
@@ -10325,10 +10461,23 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                 }
                 reviewSnapshots.remove(reviewId)
                 mutableState.update { it.copy(reviews = it.reviews.filterNot { row -> row.id == reviewId }) }
-                notice(if (publish) "已同步选定字段。本机修改可撤销；远端撤回需重新核对后同步。" else "已应用到本机，可以撤销。远端记录未改动。")
-            } catch (cancel: CancellationException) { throw cancel }
-            catch (failure: Exception) { notice(failure.message ?: "尚未完成应用，请重新核对后重试。") }
-            finally { mutableState.update { it.copy(syncing = false) } }
+                trackingNotice(review.providerId, when {
+                    publish -> "已核对并同步选定字段，秒级续播仍保存在本机。"
+                    nextStatus == review.localStatus && numbers == review.localNumbers -> "已保留本机选择，远端记录未改动。"
+                    else -> "已应用到本机，可以撤销。远端记录未改动。"
+                }, AnimeTrackingAccess.CHECKED.takeIf { publish })
+            } catch (cancel: CancellationException) {
+                if (publish) markReviewStale(reviewId, "回写已中断，远端结果尚未确认。")
+                throw cancel
+            }
+            catch (failure: Exception) {
+                val message = if (writing) failure.trackingFailureMessage() else failure.message ?: "请重新核对后再应用。"
+                markReviewStale(reviewId, message)
+                if (tracking.matches(inspected.account) && library.state.value.restoreEpoch == inspected.restoreEpoch)
+                    trackingNotice(review.providerId, message, if (writing) failure.trackingFailureAccess() else null)
+                else if (writing) notice("核对期间记录已变化，远端结果尚未确认，请重新读取。")
+            }
+            finally { finishTrackingTask() }
         }
     }
 

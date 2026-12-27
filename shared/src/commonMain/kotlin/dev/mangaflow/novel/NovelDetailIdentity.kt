@@ -5,6 +5,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bookmark
+import androidx.compose.material.icons.outlined.AccountCircle
 import androidx.compose.material.icons.outlined.BookmarkBorder
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.MyLocation
@@ -93,7 +94,8 @@ internal fun NovelDetailHero(
     coverHeight: Dp, compact: Boolean, small: Boolean, short: Boolean, split: Boolean,
     synopsisLines: Int, arrival: State<Float>?, active: Boolean, onIntroduction: () -> Unit,
     onCatalogue: (() -> Unit)?, onSources: (() -> Unit)?, onLocate: (() -> Unit)?, onLatest: (() -> Unit)?,
-    remoteFavorite: Boolean?, remoteFavoriteLoading: Boolean, onRemoteFavorite: (() -> Unit)?,
+    remoteFavorite: Boolean?, remoteFavoriteLoading: Boolean, remoteFavoriteRequiresLogin: Boolean,
+    onRemoteFavorite: (() -> Unit)?,
 ) {
     val colors = MaterialTheme.colorScheme
     val title: @Composable () -> Unit = {
@@ -194,15 +196,17 @@ internal fun NovelDetailHero(
             val favorite: @Composable () -> Unit = {
                 if (onRemoteFavorite != null) {
                     val label = when {
-                        remoteFavoriteLoading -> "正在同步"
-                        remoteFavorite == true -> "拷贝已收藏"
-                        remoteFavorite == false -> "拷贝收藏"
-                        else -> "查询拷贝收藏"
+                        remoteFavoriteRequiresLogin -> "重新登录拷贝"
+                        remoteFavoriteLoading -> "正在核对"
+                        remoteFavorite == true -> "取消云收藏"
+                        remoteFavorite == false -> "加入云收藏"
+                        else -> "查看云收藏"
                     }
                     MotionTextButton(onRemoteFavorite, enabled = active && !remoteFavoriteLoading,
                         modifier = Modifier.semantics { stateDescription = label },
                         contentPadding = PaddingValues(horizontal = 4.dp)) {
                         if (remoteFavoriteLoading) MotionBusyIndicator(Modifier.size(16.dp), strokeWidth = 1.5.dp)
+                        else if (remoteFavoriteRequiresLogin) Icon(Icons.Outlined.AccountCircle, null, Modifier.size(16.dp))
                         else Icon(if (remoteFavorite == true) Icons.Filled.Bookmark else Icons.Outlined.BookmarkBorder,
                             null, Modifier.size(16.dp))
                         Text(label, Modifier.padding(start = 4.dp), maxLines = 1,
