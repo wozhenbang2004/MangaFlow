@@ -677,7 +677,8 @@ class ExperiencePolicyStore private constructor(context: PlatformContext) {
     /** Local bytes use the same decode permits and need no source or network reservation. */
     internal suspend fun <T> withDecodeAdmission(
         optional: Boolean = false, promoted: () -> Boolean = { false },
-        onWaiting: (AdmissionWait?) -> Unit = {}, maxWaitMillis: Long? = null, block: suspend () -> T,
+        onWaiting: (AdmissionWait?) -> Unit = {}, maxWaitMillis: Long? = null,
+        smallPoster: Boolean = false, block: suspend () -> T,
     ): T {
         val started = monotonicTimeMillis()
         val foreground = !optional || promoted()
@@ -686,7 +687,14 @@ class ExperiencePolicyStore private constructor(context: PlatformContext) {
         try {
             return admit(
                 ready = {
-                    val cap = mutableState.value.decodeRequests
+                    val budget = mutableState.value
+                    // A phone row of sampled posters should not queue like four full manga pages.
+                    // Only visible thumbnails borrow lanes, never when a reader or explicit limit owns them.
+                    val posterRow = smallPoster && (!optional || promoted()) && readerUsers == 0 &&
+                        mutableOverrides.value.decodeRequests == null && budget.foreground &&
+                        (budget.visibleImageRequests ?: 0) >= 8 && budget.goal.decodeRequests >= 2 &&
+                        (resources.thermalPressure ?: 0) == 0 && (resources.processorCount ?: 1) >= 4
+                    val cap = if (posterRow) maxOf(budget.decodeRequests, 4) else budget.decodeRequests
                     val optionalCap = if (readerUsers > 0 && cap > 1 && mutableOverrides.value.decodeRequests == null) cap - 1 else cap
                     activeDecodes < cap && (!optional || promoted() || foregroundDecodeWaiters == 0 &&
                         activeOptionalDecodes < optionalCap && !readerWaiting && canDecodeOptional())
@@ -949,8 +957,15 @@ class ExperiencePolicyStore private constructor(context: PlatformContext) {
         }
         val reserve = if (foregroundUsers > 0 && readerUsers > 0 && ceiling > 1 && !manualSourceLimit) 1 else 0
         val visibleLimit = budget.visibleImageRequests
-        if (visibleImage && visibleLimit != null && !manualSourceLimit && visibleHealthy) {
-            return active < (visibleLimit - reserve).coerceAtLeast(1)
+        if (visibleImage && visibleLimit != null && !manualSourceLimit) {
+            if (visibleHealthy) return active < (visibleLimit - reserve).coerceAtLeast(1)
+            // A burst of slow or interrupted thumbnails can shrink the speculative window to one.
+            // Keep a small visible row moving, except during recovery from explicit throttling.
+            val throttledUntil = observed?.blockedUntil ?: 0L
+            if (throttledUntil == 0L || now >= throttledUntil + 30_000L) {
+                val row = minOf(visibleLimit, ceiling, maxOf(learned, 4))
+                return active < (row - reserve).coerceAtLeast(1)
+            }
         }
         return active < minOf(learned, ceiling - reserve)
     }
@@ -1027,7 +1042,9 @@ class ExperiencePolicyStore private constructor(context: PlatformContext) {
                 observed.parallelism = 1
                 observed.resetWindow()
                 observed.clearTrial()
-            } else if (failed || code != null && code >= 500 || slow) {
+            } else if ((code == null || code !in 400..499 || code == 408) &&
+                (failed || code != null && code >= 500 || slow)) {
+                // A missing or forbidden resource tells us nothing about transfer capacity.
                 observed.visibleRecoverAfter = maxOf(observed.visibleRecoverAfter, now + 30_000L)
                 observed.recoverAfter = maxOf(observed.recoverAfter, observed.visibleRecoverAfter)
                 observed.parallelism = (observed.parallelism - 1).coerceAtLeast(1)

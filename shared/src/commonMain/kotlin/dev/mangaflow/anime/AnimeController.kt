@@ -1307,8 +1307,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             experience.usage.map { it.resources.networkAvailable to it.resources.metered }
                 .distinctUntilChanged().collect {
                     invalidatePreparation()
+                    discoveryLoads.connectivityChanged()
                     if (networkOffline()) {
-                        discoveryLoads.stopOfflineRetries()
                         val screen = mutableState.value
                         // The player may still have buffered media. Only retire speculative
                         // addresses and automatic recovery, never stop or reopen that media.
@@ -1668,7 +1668,10 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         ensureDiscovery(loadHome = false)
         mutableState.update { it.copy(discoveryTab = tab) }
         when (tab) {
-            AnimeDiscoveryTab.SOURCES -> sourceBrowse.activate()
+            AnimeDiscoveryTab.SOURCES -> {
+                updateTagDiscoveryVisibility()
+                sourceBrowse.activate()
+            }
             else -> ensureDiscovery()
         }
     }

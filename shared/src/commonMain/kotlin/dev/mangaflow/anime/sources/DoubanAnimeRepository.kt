@@ -39,6 +39,11 @@ import kotlinx.coroutines.withTimeoutOrNull
 const val DOUBAN_PROVIDER = "anime-douban"
 internal const val DOUBAN_BROWSE_PAGE_SIZE = 20
 
+/** A successful but empty transport or a known missing catalogue page. No auth or schema failures. */
+internal class IncompleteDoubanCatalogue : AnimeSourceException(
+    DOUBAN_PROVIDER, AnimeSourceStage.METADATA, "豆瓣返回的动画目录不完整，请稍后重试。",
+)
+
 internal class ExpiredAnimeSearchPage : AnimeSourceException(
     DOUBAN_PROVIDER, AnimeSourceStage.SEARCH, "搜索分页已过期，请从第一页重新查找。",
 )
@@ -198,7 +203,7 @@ class DoubanAnimeRepository(context: PlatformContext) {
             val generation = cache.generation
             val document = cache.read(browseKey(query, page, selectedRoute)) ?: return@withContext null
             if (freshOnly && !cache.isFresh(document, browseKind(query))) return@withContext null
-            val result = decodeBrowse(document.text, page) ?: return@withContext null
+            val result = decodeBrowse(document.text, query, page) ?: return@withContext null
             if (freshOnly && !cache.isFresh(result.fetchedAt, browseKind(query))) return@withContext null
             checkScope(selectedRoute, generation, catalogue = true)
             AnimeCachedDiscoveryPage(result, document.savedAt, selectedRoute)
@@ -211,7 +216,7 @@ class DoubanAnimeRepository(context: PlatformContext) {
         val key = browseKey(query, page, requestedRoute)
         checkScope(requestedRoute, generation, catalogue = true)
         if (!forceRefresh) cache.read(key)?.takeIf { cache.isFresh(it, browseKind(query)) }
-            ?.let { decodeBrowse(it.text, page) }?.takeIf { cache.isFresh(it.fetchedAt, browseKind(query)) }?.let {
+            ?.let { decodeBrowse(it.text, query, page) }?.takeIf { cache.isFresh(it.fetchedAt, browseKind(query)) }?.let {
                 checkScope(requestedRoute, generation, catalogue = true)
                 return@withContext it
             }
@@ -230,12 +235,13 @@ class DoubanAnimeRepository(context: PlatformContext) {
             .addQueryParameter("sort", sort).build()
         val response = read(url, AnimeSourceStage.METADATA, requestedRoute, referer = "https://movie.douban.com/explore", catalogue = true)
         checkScope(requestedRoute, generation, catalogue = true)
+        if (response.code == 200 && response.text.isBlank()) throw IncompleteDoubanCatalogue()
         val payload = try { JSONObject(response.text) } catch (failure: Exception) {
             throw AnimeSourceException(DOUBAN_PROVIDER, AnimeSourceStage.METADATA,
                 "豆瓣没有返回动画目录，可能需要原站验证，请稍后重试。", cause = failure)
         }
         val fetchedAt = wallTimeMillis()
-        val result = DoubanAnimeParser.browse(payload, page, fetchedAt)
+        val result = parseBrowse(payload, query, page, fetchedAt)
         cache.write(key, JSONObject().put("payload", payload).put("fetchedAt", fetchedAt).toString(), generation)
         checkScope(requestedRoute, generation, catalogue = true)
         result
@@ -341,11 +347,19 @@ class DoubanAnimeRepository(context: PlatformContext) {
         while (cursors.size > 64) cursors.remove(cursors.keys.first())
     }
 
-    private fun decodeBrowse(text: String, page: Int): AnimeDiscoveryPage? = runCatching {
+    private fun parseBrowse(payload: JSONObject, query: AnimeDiscoveryQuery, page: Int, fetchedAt: Long): AnimeDiscoveryPage {
+        // An empty unfiltered directory is a failed refresh, including old empty cache
+        // entries. Empty filtered searches and the actual end of a list remain valid.
+        val unfiltered = page == 1 && query.year == null && query.region.isBlank() &&
+            query.format == null && query.selectedTags.isEmpty()
+        return DoubanAnimeParser.browse(payload, page, fetchedAt, requireItems = unfiltered)
+    }
+
+    private fun decodeBrowse(text: String, query: AnimeDiscoveryQuery, page: Int): AnimeDiscoveryPage? = runCatching {
         val document = JSONObject(text)
         val fetchedAt = document.getLong("fetchedAt")
         require(fetchedAt > 0L)
-        DoubanAnimeParser.browse(document.getJSONObject("payload"), page, fetchedAt)
+        parseBrowse(document.getJSONObject("payload"), query, page, fetchedAt)
     }.getOrNull()
 
     private fun requireSubjectId(subject: AnimeSubject): String = subject.canonicalDoubanId()?.toString()

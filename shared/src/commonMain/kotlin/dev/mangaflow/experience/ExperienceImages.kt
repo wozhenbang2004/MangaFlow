@@ -24,6 +24,7 @@ import coil3.network.NetworkResponseBody
 import coil3.network.httpHeaders
 import coil3.request.*
 import coil3.request.Options
+import coil3.size.Dimension
 import coil3.size.Scale
 import coil3.size.Size
 import dev.mangaflow.background.ApplicationOperations
@@ -670,8 +671,12 @@ private class ExperienceDecoderFactory(private val policy: ExperiencePolicyStore
         return Decoder {
             val optional = options.extras[workKey] == ExperienceImageWork.PREFETCH
             val work = options.extras[workTokenKey]
+            val smallPoster = options.extras[sourceCategoryKey] == DownloadCategory.ANIME &&
+                ((options.size.width as? Dimension.Pixels)?.px ?: Int.MAX_VALUE) <= 384 &&
+                ((options.size.height as? Dimension.Pixels)?.px ?: Int.MAX_VALUE) <= 576
             suspend fun decode(): DecodeResult? = policy.withDecodeAdmission(optional,
                 { work?.isForeground == true }, { work?.admission(PrefetchStage.CHECKING, it) },
+                smallPoster = smallPoster,
                 maxWaitMillis = if (options.extras[workKey] == ExperienceImageWork.READER && work?.isForeground == true)
                     policy.state.value.recovery.imageTimeoutSeconds.coerceAtLeast(1).toLong() * 1_000L else null) {
                 val started = monotonicTimeMillis()
@@ -782,6 +787,8 @@ private class ExperienceImageNetworkClient(
         suspend fun transfer(): T = performRequest(request, block)
         suspend fun scheduled(): T {
             val waiting: (AdmissionWait?) -> Unit = { token?.admission(PrefetchStage.DOWNLOADING, it) }
+            val reader = request.extras[workKey] == ExperienceImageWork.READER ||
+                (optional && request.extras[sourceCategoryKey] != DownloadCategory.ANIME)
             return if (optional && token?.isForeground != true) {
                 try {
                     val remaining = minOf(policy.state.value.prefetchBytes,
@@ -796,10 +803,9 @@ private class ExperienceImageNetworkClient(
                         minOf(policy.estimatedPageBytes(request.url), remaining.coerceAtLeast(0L)),
                         { token?.isForeground == true }, waiting, adjacent = token?.adjacent == true) { transfer() }
                 } catch (_: PrefetchPromoted) {
-                    policy.withImageAdmission(reader = true, source = source, onWaiting = waiting) { transfer() }
+                    policy.withImageAdmission(reader, source, waiting) { transfer() }
                 }
-            } else policy.withImageAdmission(reader = request.extras[workKey] == ExperienceImageWork.READER ||
-                token?.isForeground == true, source = source, onWaiting = waiting) { transfer() }
+            } else policy.withImageAdmission(reader, source, waiting) { transfer() }
         }
         return if (token != null) token.during(PrefetchStage.DOWNLOADING) { scheduled() } else scheduled()
     }

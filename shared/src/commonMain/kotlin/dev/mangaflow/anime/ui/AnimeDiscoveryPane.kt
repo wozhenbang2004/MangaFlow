@@ -942,6 +942,11 @@ internal fun AnimeDiscoveryFeedGrid(key: String, feed: AnimeDiscoveryFeed?, pref
     }
     val combined = feed?.query?.combined == true
     val hasScopedErrors = combined && feed?.sourceErrors?.isNotEmpty() == true
+    // Keep an already readable grid anchored throughout a background recovery.
+    // A terminal failure, access challenge or server pause still has its own action.
+    val recovering = feed != null && hasWorks && (feed.retryScheduled || feed.retryAttempt > 0) &&
+        feed.retryNotBeforeMillis == null && feed.accessMessage() == null
+    val showFeedError = feed?.error != null && !hasScopedErrors && !recovering
     val desktop = platformKind == PlatformKind.DESKTOP
     // Keep the normal pixel offset if the work is still on screen. A resized window, an
     // inserted watch shelf or a changed weekday grouping can otherwise hide the chosen work.
@@ -969,7 +974,7 @@ internal fun AnimeDiscoveryFeedGrid(key: String, feed: AnimeDiscoveryFeed?, pref
     fun cardFocus(item: AnimeDiscoveryItem): Modifier =
         if (target != null && target.keyboard && target.itemKey == item.key) Modifier.focusRequester(focus) else Modifier
     val headingCount = if (target == null) 0 else listOf(gallery, homeNavigation != null,
-        catalogueHeader != null, feed?.error != null && !hasScopedErrors,
+        catalogueHeader != null, showFeedError,
         hasScopedErrors && feed?.moreError == null, feed?.query?.let { it.calendar && (it.weekday ?: 0) in 1..7 } == true
     ).count { it }
     val minimumVisible = with(LocalDensity.current) { 56.dp.roundToPx() }
@@ -1036,7 +1041,7 @@ internal fun AnimeDiscoveryFeedGrid(key: String, feed: AnimeDiscoveryFeed?, pref
         canScrollForward = { scroll.canScrollForward }, onLoadMore = onMore, actionLabel = "加载更多番剧")
     Box(modifier) {
     MotionRefreshBox(enabled = active && pickVisit == null && feed?.loading != true && feed?.loadingMore != true,
-        refreshing = pickVisit == null && feed?.loading == true && feed.items.isNotEmpty(), onRefresh = onRefresh,
+        refreshing = pickVisit == null && !recovering && feed?.loading == true && feed.items.isNotEmpty(), onRefresh = onRefresh,
         indicatorTop = contentTopPadding + 4.dp, actionLabel = "刷新番剧") {
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val gridWidth = maxWidth
@@ -1065,6 +1070,12 @@ internal fun AnimeDiscoveryFeedGrid(key: String, feed: AnimeDiscoveryFeed?, pref
                 if (desktop) onMore() else onPreparePage()
             }
         }
+        val orderedWorks = remember(works, calendarDays) {
+            if (calendarDays.isEmpty()) works else calendarDays.flatMap { it.second }
+        }
+        val posterWindow = rememberAnimePosterWindow(artwork.active && hasCalendarArtwork, scroll, orderedWorks,
+            feed?.query?.provider, columns, cardWidth)
+        CompositionLocalProvider(LocalAnimePosterWindow provides posterWindow) {
         LazyVerticalGrid(GridCells.Fixed(columns), state = scroll, modifier = Modifier.fillMaxSize()
             .then(if (desktop) Modifier else Modifier.bottomPullLoad(pull)),
             userScrollEnabled = active,
@@ -1104,7 +1115,7 @@ internal fun AnimeDiscoveryFeedGrid(key: String, feed: AnimeDiscoveryFeed?, pref
                     catalogueHeader(gridWidth)
                 }
             }
-            if (feed?.error != null && !hasScopedErrors) item(key = "error", span = { GridItemSpan(maxLineSpan) }) {
+            if (showFeedError && feed != null) item(key = "error", span = { GridItemSpan(maxLineSpan) }) {
                 val listName = when (key) {
                     animeDiscoveryFeedKey(AnimeDiscoveryTab.HOME) -> "发现"
                     animeDiscoveryFeedKey(AnimeDiscoveryTab.SEASON) -> animeDiscoverySeasonTitle(feed.query) + "番单"
@@ -1213,7 +1224,7 @@ internal fun AnimeDiscoveryFeedGrid(key: String, feed: AnimeDiscoveryFeed?, pref
                 key = "partial-more", span = { GridItemSpan(maxLineSpan) }) {
                 AnimeDiscoveryPartialStatus(feed, onRetry.takeIf { active && !feed.loading && !feed.loadingMore })
             }
-            if (feed?.moreError != null && !hasScopedErrors) item(key = "more-error", span = { GridItemSpan(maxLineSpan) }) {
+            if (feed?.moreError != null && !hasScopedErrors && !recovering) item(key = "more-error", span = { GridItemSpan(maxLineSpan) }) {
                 val provider = if (combined) "" else animeDiscoveryProviderLabel(feed.query.provider) + " · "
                 val reason = feed.accessMessage()
                 AnimeDiscoveryInlineStatus(if (reason != null) "${provider}第 ${feed.page.toLong() + 1} 页 · $reason" +
@@ -1234,6 +1245,7 @@ internal fun AnimeDiscoveryFeedGrid(key: String, feed: AnimeDiscoveryFeed?, pref
                     BottomPullLoadIndicator(pull, Modifier.size(32.dp))
                 }
             }
+        }
         }
         if (desktop) DesktopVerticalScrollbar(scroll,
             Modifier.align(Alignment.CenterEnd).fillMaxHeight().padding(end = 2.dp))

@@ -6,9 +6,12 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
+import coil3.compose.AsyncImagePainter
+import coil3.network.HttpException
 import coil3.request.CachePolicy
 import coil3.request.ImageRequest
 import coil3.request.crossfade
@@ -20,8 +23,11 @@ import dev.mangaflow.anime.AnimeLibraryEntry
 import dev.mangaflow.anime.AnimeSubject
 import dev.mangaflow.anime.canonicalBangumiId
 import dev.mangaflow.anime.canonicalDoubanId
+import dev.mangaflow.net.networkFailureKind
+import dev.mangaflow.experience.ExperiencePolicyStore
 import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.imagePlatformContext
+import dev.mangaflow.reader.canRetryReaderImage
 import dev.mangaflow.ui.MediaCoverLoading
 import dev.mangaflow.ui.MediaCoverRetry
 import dev.mangaflow.ui.MediaJacketScale
@@ -29,6 +35,9 @@ import dev.mangaflow.ui.mangaCoverCard
 import dev.mangaflow.ui.mediaCoverUsable
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.MangaMotion
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import okio.IOException
 
 internal val LocalAnimeWindowStarted = compositionLocalOf { true }
 
@@ -67,25 +76,85 @@ internal fun rememberLibraryPosters(entry: AnimeLibraryEntry): List<AnimeCover> 
     }
 }
 
-/** Late search providers can append a second or third poster. Remember failures
- * by exact address and source so that appending the result never retries a dead
- * primary, and removing a source immediately withdraws its image. */
-internal class AnimeCoverSession(private val cached: AnimeCover? = null) {
+/** Share the reader's cancellation, access, Retry-After, TLS and storage exclusions.
+ * An unusable pixel spacer alone never triggers a network retry. */
+internal fun canRetryAnimeCover(failure: Throwable): Boolean {
+    if (!canRetryReaderImage(failure)) return false
+    var io = false
+    var cause: Throwable? = failure
+    for (depth in 0 until 8) {
+        val current = cause ?: break
+        if (current is HttpException) return when (current.response.code) {
+            408, 500, 502, 503, 504 -> true
+            else -> false
+        }
+        if (current is IOException) io = true
+        cause = current.cause
+    }
+    return io || networkFailureKind(failure) != null
+}
+
+/** Give each available backup a chance immediately. Only failed, transient addresses
+ * can re-enter the queue, and a late result must still belong to this same source. */
+internal class AnimeCoverSession(cached: AnimeCover? = null) {
     private var rejected by mutableStateOf<Set<AnimeCover>>(emptySet())
+    private var temporary = emptySet<AnimeCover>()
+    private var delivered = cached
+    private var attempts = 0
+    private var refresh = false
     var revision by mutableIntStateOf(0)
         private set
+    val cacheRevision: Int get() = if (refresh) revision else 0
 
     fun current(choices: List<AnimeCover>): AnimeCover? {
-        if (revision == 0 && cached != null && cached in choices && cached !in rejected) return cached
+        delivered?.takeIf { it in choices && it !in rejected }?.let { return it }
         return choices.firstOrNull { it !in rejected }
     }
 
-    fun reject(cover: AnimeCover, requestRevision: Int) {
-        if (revision == requestRevision && cover !in rejected) rejected = rejected + cover
+    fun accept(cover: AnimeCover, requestRevision: Int) {
+        if (revision != requestRevision || cover in rejected) return
+        delivered = cover
+        refresh = false
+    }
+
+    fun reject(cover: AnimeCover, requestRevision: Int, failure: Throwable? = null) {
+        if (revision != requestRevision || cover in rejected) return
+        if (attempts < 2 && failure != null &&
+            (cover.url.startsWith("https://", true) || cover.url.startsWith("http://", true)) &&
+            canRetryAnimeCover(failure)) temporary = temporary + cover
+        rejected = rejected + cover
+    }
+
+    /** Composed only after all choices failed. Leaving the viewport or receiving
+     * a new candidate cancels the wait without consuming another attempt. */
+    @Composable
+    fun autoRetry(choices: List<AnimeCover>): Boolean {
+        val candidate = choices.firstOrNull { it in temporary } ?: return false
+        if (attempts >= 2 || current(choices) != null) return false
+        val owner = revision
+        val context = LocalMangaContext.current
+        LaunchedEffect(this, choices, owner, context) {
+            delay((if (attempts == 0) 250L else 1_000L) + (candidate.hashCode() and 127))
+            // An offline phone should not spend both attempts before it reconnects.
+            val usage = ExperiencePolicyStore.get(context).usage
+            if (usage.value.resources.networkAvailable == false)
+                usage.first { it.resources.networkAvailable == true }
+            if (revision != owner || current(choices) != null) return@LaunchedEffect
+            attempts++
+            refresh = false
+            rejected = rejected - temporary
+            temporary = emptySet()
+            revision++
+        }
+        return true
     }
 
     fun retry() {
         if (rejected.isNotEmpty()) {
+            attempts = 0
+            temporary = emptySet()
+            delivered = null
+            refresh = true
             rejected = emptySet()
             revision++
         }
@@ -146,38 +215,71 @@ internal fun AnimeCoverImage(
     retry: Boolean = false, fade: Boolean = false, contentScale: ContentScale = MediaJacketScale,
     loadArtwork: Boolean = true,
 ) {
-    val session = remember(choices.firstOrNull()) { AnimeCoverSession() }
-    // Keep rejected choices and manual retry state when leaving the viewport, but release
-    // the image painter and any in-flight request. Never start a new request while hidden.
-    if (!loadArtwork || !LocalAnimeWindowStarted.current) {
-        MediaCoverLoading(modifier)
-        return
-    }
+    val session = remember(choices.firstOrNull()) { AnimeCoverSession(rememberedAnimeCover(choices)) }
+    val active = loadArtwork && LocalAnimeWindowStarted.current
     val cover = session.current(choices)
     val revision = session.revision
+    val owner = remember(session, cover, active, revision) { Any() }
+    val liveOwner by rememberUpdatedState(owner)
+    // Keep rejected choices and manual retry state when leaving the viewport, but release
+    // the image painter and any in-flight request. Never start a new request while hidden.
+    if (!active) {
+        CachedAnimeCover(choices, modifier, contentScale)
+        return
+    }
     Box(modifier.background(MaterialTheme.colorScheme.surfaceContainerLow), contentAlignment = Alignment.Center) {
         MediaCoverLoading()
         if (cover == null) {
-            if (retry && choices.isNotEmpty()) BoxWithConstraints(Modifier.matchParentSize()) {
-                // Keep small posters a single, predictable work target.
-                if (maxWidth >= 86.dp && maxHeight >= 126.dp)
+            if (!session.autoRetry(choices) && retry && choices.isNotEmpty()) BoxWithConstraints(Modifier.matchParentSize()) {
+                // Leave room for a separate open target even in the four-column grid.
+                if (maxWidth >= 68.dp && maxHeight >= 100.dp)
                     MediaCoverRetry(Modifier.align(Alignment.BottomEnd).padding(3.dp), title, onRetry = session::retry)
             }
         } else key(cover, revision) {
+            if (revision == 0 && AwaitAnimeCoverWarmup(cover)) {
+                CachedAnimeCover(choices, Modifier.matchParentSize(), contentScale)
+                return@key
+            }
             val context = LocalMangaContext.current
             val crossfade = fade && LocalMotionEnabled.current && !LocalGlassAccessibilitySettings.current.run {
                 reduceTransparency || increaseContrast
             }
-            val request = remember(context, cover, revision, crossfade) {
-                ImageRequest.Builder(imagePlatformContext(context)).animePosterRequest(cover, revision)
+            val request = remember(context, session, cover, revision, crossfade) {
+                val cached = if (session.cacheRevision == 0) animeCoverMemoryKey(cover) else null
+                ImageRequest.Builder(imagePlatformContext(context)).animePosterRequest(cover, session.cacheRevision)
+                    .placeholderMemoryCacheKey(cached)
                     .crossfade(if (crossfade) MangaMotion.Content else 0).build()
             }
+            var displayed by remember(session) { mutableStateOf<Painter?>(null) }
             AsyncImage(request, null, Modifier.fillMaxSize(), contentScale = contentScale,
-                onSuccess = {
-                    val image = it.result.image
-                    if (!mediaCoverUsable(image.width, image.height)) session.reject(cover, revision)
-                },
-                onError = { session.reject(cover, revision) })
+                transform = { state ->
+                    when (state) {
+                        is AsyncImagePainter.State.Loading -> displayed?.let { state.copy(painter = it) } ?: state
+                        is AsyncImagePainter.State.Error -> displayed?.let { state.copy(painter = it) } ?: state
+                        is AsyncImagePainter.State.Success -> {
+                            val image = state.result.image
+                            val previous = displayed
+                            if (previous != null && !mediaCoverUsable(image.width, image.height))
+                                state.copy(painter = previous) else state
+                        }
+                        else -> state
+                    }
+                }, onState = { state ->
+                    if (owner === liveOwner && revision == session.revision) when (state) {
+                        is AsyncImagePainter.State.Success -> {
+                            val image = state.result.image
+                            if (mediaCoverUsable(image.width, image.height)) {
+                                displayed = state.painter
+                                session.accept(cover, revision)
+                                rememberAnimeCoverHit(cover, state.result.memoryCacheKey)
+                            } else if (displayed == null) session.reject(cover, revision)
+                        }
+                        is AsyncImagePainter.State.Error -> if (displayed == null)
+                            session.reject(cover, revision, state.result.throwable)
+                        is AsyncImagePainter.State.Loading -> if (state.painter != null) displayed = state.painter
+                        else -> Unit
+                    }
+                })
         }
     }
 }

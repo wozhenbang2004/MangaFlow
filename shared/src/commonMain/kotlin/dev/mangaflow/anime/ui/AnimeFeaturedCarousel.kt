@@ -594,44 +594,53 @@ private fun AnimeFeaturedCard(entry: AnimeFeaturedEntry, frame: DiscoveryFrame, 
     val interaction = remember(entry.key) { MutableInteractionSource() }
     val latestOnReady by rememberUpdatedState(onReady)
     val latestOnError by rememberUpdatedState(onError)
-    val session = remember(entry.posters) { AnimeCoverSession(previousPoster?.cover) }
+    val session = remember(entry.posters) {
+        AnimeCoverSession(previousPoster?.cover ?: rememberedAnimeCover(entry.posters))
+    }
     val cover = session.current(entry.posters)
     val revision = session.revision
-    val cached = previousPoster?.takeIf { revision == 0 && it.cover == cover }
+    val cached = if (session.cacheRevision == 0 && cover != null) {
+        previousPoster?.takeIf { it.cover == cover }?.cacheKey ?: animeCoverMemoryKey(cover)
+    } else null
+    val retrying = if (artworkActive && cover == null) session.autoRetry(entry.posters) else false
     var decoded by remember(session) { mutableStateOf<CoilImage?>(null) }
     var deliveredPainter by remember(session) { mutableStateOf<Painter?>(null) }
     var fadeFirstDelivery by remember(session) { mutableStateOf(false) }
     // Keep the exact source and size with the request. A cached receipt for
     // another candidate must not show while the current one is being verified.
-    val request = remember(context, cover, revision, imageWidthPx, imageHeightPx) {
+    val request = remember(context, session, cover, revision, imageWidthPx, imageHeightPx) {
         cover?.let {
-            ImageRequest.Builder(imagePlatformContext(context)).animePosterRequest(it, revision)
+            ImageRequest.Builder(imagePlatformContext(context)).animePosterRequest(it, session.cacheRevision)
                 .softwareBitmap().size(imageWidthPx, imageHeightPx)
-                .placeholderMemoryCacheKey(cached?.cacheKey).crossfade(false).build()
+                .placeholderMemoryCacheKey(cached).crossfade(false).build()
         }
     }
     val token = remember(session, request, artworkActive) { Any() }
     val currentToken by rememberUpdatedState(token)
     val painter = if (!artworkActive || cover == null || request == null) null else key(session, cover, revision) {
-        fun failed() {
+        fun failed(failure: Throwable? = null) {
             // Resizing can start a second decode. A failure there never replaces
             // the already delivered version of the same jacket.
-            if (token === currentToken && deliveredPainter == null) session.reject(cover, revision)
+            if (token === currentToken && deliveredPainter == null) session.reject(cover, revision, failure)
         }
         rememberAsyncImagePainter(request, contentScale = ContentScale.Fit,
-            onError = { failed() }, onSuccess = { result ->
+            onError = { failed(it.result.throwable) }, onSuccess = { result ->
                 val image = result.result.image
                 if (!mediaCoverUsable(image.width, image.height)) failed()
                 else if (token === currentToken && session.revision == revision && session.current(entry.posters) == cover) {
                     if (deliveredPainter == null)
                         fadeFirstDelivery = result.result.dataSource != DataSource.MEMORY_CACHE && cached == null
+                    session.accept(cover, revision)
+                    rememberAnimeCoverHit(cover, result.result.memoryCacheKey)
                     deliveredPainter = result.painter
                     decoded = image
                     latestOnReady(FeaturedPosterInfo(cover, result.result.memoryCacheKey))
                 }
             })
     }
-    LaunchedEffect(session, cover, artworkActive) { if (artworkActive && cover == null) latestOnError() }
+    LaunchedEffect(session, cover, artworkActive, retrying) {
+        if (artworkActive && cover == null && !retrying) latestOnError()
+    }
     val artwork = deliveredPainter ?: painter
     val colors = MaterialTheme.colorScheme
     val artworkAlpha = key(session, cover) {
@@ -703,8 +712,8 @@ private fun AnimeFeaturedCard(entry: AnimeFeaturedEntry, frame: DiscoveryFrame, 
                     .mangaCoverCard(if (frame.compact) 9.dp else 13.dp, if (solidCaption) 0.dp else 10.dp),
                     contentAlignment = Alignment.Center) {
                     if (artwork == null) {
-                        MediaCoverLoading()
-                        if (artworkActive && cover == null && entry.posters.isNotEmpty())
+                        CachedAnimeCover(entry.posters, Modifier.matchParentSize(), ContentScale.Fit)
+                        if (artworkActive && cover == null && !retrying && entry.posters.isNotEmpty())
                             MediaCoverRetry(Modifier.align(Alignment.BottomEnd), entry.title,
                                 enabled = enabled, onRetry = session::retry)
                     } else {

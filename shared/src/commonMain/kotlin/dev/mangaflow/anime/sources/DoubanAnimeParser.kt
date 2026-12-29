@@ -181,9 +181,12 @@ internal object DoubanAnimeParser {
     /** Lanerc douban.js 2.0.0: rexxar items, without its filter-dropping tag-search fallback.
      * SHA256 c9ab5e9fe51147ceae6d0811cef52c359b21df1908405ac262a0a6ddb263c7d7.
      */
-    fun browse(payload: JSONObject, page: Int, fetchedAt: Long): AnimeDiscoveryPage {
+    fun browse(payload: JSONObject, page: Int, fetchedAt: Long, requireItems: Boolean): AnimeDiscoveryPage {
         val rows = payload.optJSONArray("items")
             ?: fail(AnimeSourceStage.METADATA, "豆瓣没有返回动画目录，请稍后重试。")
+        if (rows.length() == 0 && (payload.optInt("code", 0) !in setOf(0, 200) || payload.optInt("errcode", 0) != 0 ||
+                !payload.isNull("error") || !payload.isNull("captcha")))
+            fail(AnimeSourceStage.METADATA, "豆瓣没有返回可用的动画目录，请检查原站访问提示。")
         val items = (0 until rows.length()).mapNotNull { index ->
             val row = rows.optJSONObject(index)
                 ?: fail(AnimeSourceStage.METADATA, "豆瓣目录条目格式已变化，请稍后重试。")
@@ -218,8 +221,8 @@ internal object DoubanAnimeParser {
         if (rows.length() > 0 && items.isEmpty()) fail(AnimeSourceStage.METADATA, "豆瓣这一页未返回可确认的动画作品，请重试。")
         val offset = (page - 1L) * DOUBAN_BROWSE_PAGE_SIZE
         val total = payload.optLong("total", -1L).takeIf { it >= 0 }
-        if (rows.length() == 0 && total != null && offset < total)
-            fail(AnimeSourceStage.METADATA, "豆瓣返回的动画分页不完整，请重试。")
+        if (rows.length() == 0 && (requireItems || total != null && offset < total))
+            throw IncompleteDoubanCatalogue()
         return AnimeDiscoveryPage(items, page,
             if (total != null) offset + rows.length() < total else rows.length() >= DOUBAN_BROWSE_PAGE_SIZE,
             fetchedAt)

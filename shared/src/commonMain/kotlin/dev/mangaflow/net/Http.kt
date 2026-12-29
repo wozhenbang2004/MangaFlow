@@ -361,6 +361,12 @@ class NetworkClient(
             throw cancel
         } catch (failure: Exception) {
             failed = true
+            // A truncated read is a transport failure here. Keep EOF from parsers and
+            // local files outside this classification, and leave writes to their owner.
+            if (request.method == "GET" && !streaming && failure is okio.EOFException) {
+                val kind = NetworkFailureKind.CONNECTION
+                throw NetworkTransferException(kind, kind.message, failure)
+            }
             if (streaming && failure !is NetworkTransferException) {
                 networkFailureKind(failure)?.let { identified ->
                     val kind = if (identified == NetworkFailureKind.TRANSFER_TIMEOUT && received == 0L)

@@ -3,6 +3,7 @@ package dev.mangaflow.anime
 import dev.mangaflow.anime.sources.AnimeCachedDiscoveryPage
 import dev.mangaflow.anime.sources.AnimeDiscoveryRepository
 import dev.mangaflow.anime.sources.AnimeSourceException
+import dev.mangaflow.anime.sources.IncompleteDoubanCatalogue
 import dev.mangaflow.anime.sources.discoveryRetryDelay
 import dev.mangaflow.anime.sources.readPause
 import dev.mangaflow.net.DownloadRouteException
@@ -72,16 +73,43 @@ internal class AnimeDiscoveryLoads(
     private var visitSequence = 0L
     private var failureSequence = 0L
 
-    /** Losing connectivity retires only scheduled reads. Existing cards, page cursors and
-     * a user-initiated request that could still yield a cached page remain valid. */
-    fun stopOfflineRetries() {
-        (slots.values + retained.values).forEach { slot ->
-            slot.sources.forEach { source ->
-                source.retryAt = null
-                source.retryRequest = null
-                source.retryAfterVisit = null
-                source.recovery?.cancel()
+    /** A disconnect pauses the timer, not the failed read's identity, budget or server deadline.
+     * Resume only the exact visible sources that were already eligible to retry. */
+    fun connectivityChanged() {
+        val disconnected = offline()
+        visibleFeeds.forEach { (key, view) ->
+            val slot = slots[key]?.takeIf { it.query == view.query } ?: return@forEach
+            if (disconnected) {
+                var changed = false
+                slot.sources.forEach { source -> if (stopTimer(source)) changed = true }
+                if (changed) publish(key, slot)
+            } else {
+                slot.sources.forEach { source -> scheduleRecovery(key, slot, source) }
             }
+        }
+    }
+
+    private fun stopTimer(source: SourceLoad): Boolean {
+        val timer = source.recovery ?: return false
+        source.recovery = null
+        timer.cancel()
+        source.feed = source.feed.copy(retryScheduled = false, retryAttempt = 0)
+        return true
+    }
+
+    private fun pauseRecovery(key: String, source: SourceLoad) {
+        stopTimer(source)
+        val interrupted = source.retryRequest?.takeIf { source.job?.isActive == true }
+        if (interrupted != null) {
+            // Retire a dispatched automatic retry before releasing the tab. A user-initiated
+            // first read may still finish and supply the next visit with its cached page.
+            ++source.generation
+            source.job?.cancel()
+            source.job = null
+            rememberRecovery(key, source, interrupted)
+            source.feed = source.feed.copy(loading = false, loadingMore = false, retryAttempt = 0,
+                error = if (interrupted.append) source.feed.error else interrupted.error,
+                moreError = interrupted.error.takeIf { interrupted.append })
         }
     }
 
@@ -100,13 +128,9 @@ internal class AnimeDiscoveryLoads(
                 slot.sources.forEach { source ->
                     source.nextCachedPage?.cancel()
                     source.nextCachedPage = null
-                    source.recovery?.cancel()
-                    source.recovery = null
-                    val attempt = source.feed.retryAttempt.takeIf { source.job?.isActive == true } ?: 0
-                    if (source.feed.retryScheduled || attempt != source.feed.retryAttempt) {
-                        source.feed = source.feed.copy(retryScheduled = false, retryAttempt = attempt)
-                        changed = true
-                    }
+                    val before = source.feed
+                    pauseRecovery(key, source)
+                    if (source.feed !== before) changed = true
                 }
                 if (changed) publish(key, slot)
             }
@@ -117,19 +141,11 @@ internal class AnimeDiscoveryLoads(
         val previous = slots.remove(key) ?: return
         previous.projection = null
         previous.sources.forEach { source ->
-            val interrupted = source.retryRequest?.takeIf { source.job?.isActive == true }
-            if (interrupted != null) {
-                // Changing filters may interrupt a retry; returning keeps its remaining budget.
-                rememberRecovery(key, source, interrupted)
-                source.feed = source.feed.copy(error = if (interrupted.append) source.feed.error else interrupted.error,
-                    moreError = interrupted.error.takeIf { interrupted.append })
-            }
+            pauseRecovery(key, source)
             ++source.generation
             source.job?.cancel()
-            source.recovery?.cancel()
             source.nextCachedPage?.cancel()
             source.job = null
-            source.recovery = null
             source.nextCachedPage = null
             source.feed = source.feed.copy(loading = false, loadingMore = false, retryScheduled = false, retryAttempt = 0)
         }
@@ -282,8 +298,9 @@ internal class AnimeDiscoveryLoads(
             source.verifiedRange = false
             source.refreshRequired = force
         }
-        source.recovery?.cancel()
-        source.recovery = null
+        // A timer that just fired hands its state directly to loading without flashing
+        // the terminal error row between attempts. Only a manual read cancels it.
+        if (recoveryRequest == null) stopTimer(source) else source.recovery = null
         source.job?.cancel()
         source.feed = before.copy(loading = !paging, loadingMore = paging,
             error = if (paging) before.error else null, moreError = null,
@@ -390,10 +407,12 @@ internal class AnimeDiscoveryLoads(
                 } ?: "这一栏暂未取得，可单独重试。"
                 val response = failure as? AnimeSourceException
                 val pause = response?.readPause()
-                val reconnectRequest = if (slot.sources.size == 1 && page == lastPage && response != null && response.httpStatus == null &&
-                    pause == null && discoveryRetryDelay(response) != null) ++failureSequence else null
-                // The user armed one reconnect read, not a fresh automatic attempt budget.
+                // An explicitly armed reconnect is a single read. Offer that control only
+                // once automatic recovery no longer owns a pending network attempt.
                 if (!reconnect) rememberRecovery(key, source, RetryRequest(page, paging, lastPage, message), failure)
+                val pending = source.retryAt != null && source.retryAfterVisit == null
+                val reconnectRequest = if (!pending && slot.sources.size == 1 && page == lastPage && response != null &&
+                    response.httpStatus == null && pause == null && discoveryRetryDelay(response) != null) ++failureSequence else null
                 update { it.copy(loading = false, loadingMore = false,
                     error = if (paging) it.error else message, moreError = message.takeIf { paging },
                     retryScheduled = false, retryAttempt = 0, retryNotBeforeMillis = pause?.until,
@@ -415,26 +434,25 @@ internal class AnimeDiscoveryLoads(
 
     private fun rememberRecovery(key: String, source: SourceLoad, request: RetryRequest, failure: Exception? = null) {
         val remaining = RETRY_DELAYS.getOrNull(source.recoveryAttempts)
-        // An empty HOME page with a known transient failure must not become permanently
-        // manual-only. Once the normal budget is exhausted, allow one read on a new visit.
-        // A cancelled retry was already eligible; a new failure still needs typed evidence.
-        val canReopen = remaining == null && isEmptyHomeRead(key, source, request)
+        // Cached cards do not make a failed home refresh successful. After the normal
+        // budget, allow only one revalidation on a new visit, keeping the full loaded range.
+        val canReopen = remaining == null && isHomeRead(key, request)
         val backoff = remaining ?: RETRY_DELAYS.last().takeIf { canReopen }
-        val wait = backoff?.takeUnless { offline() }?.let {
-            if (failure == null) it else discoveryRetryDelay(failure, transientDelay = it)?.coerceAtLeast(it)
+        val wait = backoff?.let {
+            if (failure == null || failure is IncompleteDoubanCatalogue) it
+            else discoveryRetryDelay(failure, transientDelay = it)?.coerceAtLeast(it)
         }
         source.retryAt = wait?.let { monotonicTimeMillis() + it }
         source.retryRequest = request.takeIf { wait != null }
         source.retryAfterVisit = visitSequence.takeIf { wait != null && canReopen }
     }
 
-    private fun isEmptyHomeRead(key: String, source: SourceLoad, request: RetryRequest): Boolean =
-        key == animeDiscoveryFeedKey(AnimeDiscoveryTab.HOME) && !request.append && request.page == 1L &&
-            request.lastPage == 1L && source.feed.items.isEmpty()
+    private fun isHomeRead(key: String, request: RetryRequest): Boolean =
+        key == animeDiscoveryFeedKey(AnimeDiscoveryTab.HOME) && !request.append && request.page == 1L
 
     private fun mayReloadOnReturn(key: String, slot: Slot, source: SourceLoad, request: RetryRequest): Boolean {
         val view = visibleFeeds[key]?.takeIf { it.query == slot.query } ?: return false
-        return isEmptyHomeRead(key, source, request) && source.retryAfterVisit?.let { view.visit > it } == true
+        return isHomeRead(key, request) && source.retryAfterVisit?.let { view.visit > it } == true
     }
 
     private fun scheduleRecovery(key: String, slot: Slot, source: SourceLoad) {
@@ -442,7 +460,7 @@ internal class AnimeDiscoveryLoads(
         val retry = source.retryRequest ?: return
         val view = visibleFeeds[key]?.takeIf { it.query == slot.query } ?: return
         val reopening = source.recoveryAttempts >= RETRY_DELAYS.size
-        if (source.job?.isActive == true || source.recovery != null ||
+        if (offline() || source.job?.isActive == true || source.recovery != null ||
             (reopening && !mayReloadOnReturn(key, slot, source, retry))) return
         val generation = source.generation
         lateinit var recovery: Job
@@ -455,9 +473,6 @@ internal class AnimeDiscoveryLoads(
                         ensure(key)
                         return@launch
                     }
-                    source.recovery = null
-                    source.feed = source.feed.copy(retryScheduled = false, retryAttempt = 0)
-                    publish(key, slot)
                     load(key, slot, source, append = retry.append, force = true,
                         preserveRange = !retry.append && retry.lastPage > 1, recoveryRequest = retry)
                 }
@@ -514,6 +529,6 @@ internal class AnimeDiscoveryLoads(
     }
 
     private companion object {
-        val RETRY_DELAYS = longArrayOf(2_000L, 5_000L, 12_000L)
+        val RETRY_DELAYS = longArrayOf(450L, 1_500L, 4_000L)
     }
 }
