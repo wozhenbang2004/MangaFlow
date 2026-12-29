@@ -27,9 +27,7 @@ import coil3.request.ImageRequest
 import coil3.request.crossfade
 import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.imagePlatformContext
-import dev.mangaflow.ui.MediaCoverFallback
 import dev.mangaflow.ui.MediaCoverLoading
-import dev.mangaflow.ui.MediaCoverSection
 import dev.mangaflow.ui.MediaJacketScale
 import dev.mangaflow.ui.mediaCoverUsable
 import dev.mangaflow.ui.platform.softwareBitmap
@@ -169,19 +167,21 @@ private class SceneRequest {
 /** Sized by the bounded card itself. The larger stage can use the successful result immediately. */
 @Composable
 internal fun GalCoverPicture(
-    state: GalCoverState, title: String, modifier: Modifier = Modifier, credit: String = "",
-    miniature: Boolean = false, contentScale: ContentScale = MediaJacketScale, cacheOnly: Boolean = false,
+    state: GalCoverState, modifier: Modifier = Modifier,
+    contentScale: ContentScale = MediaJacketScale, cacheOnly: Boolean = false,
     active: Boolean = true, discoveryPreview: Boolean = false,
 ) {
     val url = state.source
     if (url == null) {
-        MediaCoverFallback(title, MediaCoverSection.GALGAME, modifier, credit = credit, miniature = miniature)
+        MediaCoverLoading(modifier)
         return
     }
     if (!active) {
         // Keep the last frame behind a dialog. An incomplete fetch or fallback chain
         // has no work to do until the owning surface is active again.
-        state.decoded?.let { Image(it.painter, null, modifier.fillMaxSize(), contentScale = contentScale) }
+        val held = state.decoded
+        if (held == null) MediaCoverLoading(modifier)
+        else Image(held.painter, null, modifier.fillMaxSize(), contentScale = contentScale)
         return
     }
     val context = LocalMangaContext.current
@@ -232,6 +232,6 @@ internal fun GalOnlineThumb(game: GalOnlineGame, modifier: Modifier) {
         val state = remember(game.stageId, game.cover, game.artwork) {
             GalCoverState(GalCoverImages(game.cover, game.artwork), wide = false)
         }
-        GalCoverPicture(state, game.title, miniature = true)
+        GalCoverPicture(state)
     }
 }

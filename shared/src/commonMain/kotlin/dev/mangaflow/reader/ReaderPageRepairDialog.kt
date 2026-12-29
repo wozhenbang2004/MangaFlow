@@ -68,6 +68,7 @@ import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.platform.imagePlatformContext
 import dev.mangaflow.ui.ChapterSourceLogo
+import dev.mangaflow.ui.MediaCoverLoading
 import dev.mangaflow.ui.DesktopVerticalScrollbar
 import dev.mangaflow.ui.ExperienceReveal
 import dev.mangaflow.ui.LocalMangaWindow
@@ -464,12 +465,11 @@ private fun RepairComparisonImage(side: RepairImageSide, referenceIndex: Int, co
                     Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
             } }
             if (content.phase == ReaderRepairPhase.DIRECTORY || content.phase == ReaderRepairPhase.IMAGE) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    MotionBusyIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
-                    if (platformKind == PlatformKind.DESKTOP) Text(
-                        if (content.phase == ReaderRepairPhase.DIRECTORY) "正在读取备用目录" else "正在准备备用预览",
-                        style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
+                if (content.preview == null) MediaCoverLoading()
+                MotionBusyIndicator(Modifier.size(20.dp).semantics {
+                    contentDescription = if (content.phase == ReaderRepairPhase.DIRECTORY)
+                        "正在读取备用目录" else "正在准备备用预览"
+                }, strokeWidth = 1.6.dp)
             } else if (content.preview == null) Icon(Icons.Outlined.ImageNotSupported, "备用页尚不可用",
                 Modifier.size(24.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
         }
@@ -508,10 +508,8 @@ private fun RepairReferenceImage(page: Page, headers: Map<String, String>, sourc
 
 @Composable
 private fun RepairMissingReference() {
-    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Icon(Icons.Outlined.ImageNotSupported, null, Modifier.size(24.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-        Text("本机无参考图", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-    }
+    Icon(Icons.Outlined.ImageNotSupported, "本机无参考图", Modifier.size(24.dp),
+        tint = MaterialTheme.colorScheme.onSurfaceVariant)
 }
 
 @Composable

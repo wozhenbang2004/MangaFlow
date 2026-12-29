@@ -16,6 +16,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
+import dev.mangaflow.platform.PlatformKind
+import dev.mangaflow.platform.platformKind
 import dev.mangaflow.platform.monotonicTimeMillis
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -537,21 +539,27 @@ private fun OnlineLine(
     val colors = MaterialTheme.colorScheme
     BoxWithConstraints(modifier.fillMaxWidth().padding(vertical = 2.dp)) {
         val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-        val inline = maxWidth < 304.dp * scale
-        val cover = if (maxWidth >= 240.dp * scale) 64.dp else 46.dp
+        val phone = platformKind == PlatformKind.ANDROID
+        val inline = maxWidth < (if (phone) 264.dp else 304.dp) * scale
+        val cover = when {
+            maxWidth < 240.dp * scale -> 46.dp
+            phone -> 54.dp
+            else -> 64.dp
+        }
         val hasLibraryAction = local?.resume == true || local?.kind == TodayKind.GAME
         Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
             .background(if (local != null) colors.tertiaryContainer.copy(alpha = .24f) else Color.Transparent)
             .preferencePointerSurface(interaction).motionPress(interaction, pressedScale = .985f)
             .clickable(interaction, null, role = Role.Button, onClickLabel = "查看详情") { open(work) }
-            .padding(horizontal = 10.dp, vertical = 9.dp),
+            .padding(horizontal = 10.dp, vertical = if (phone) 4.dp else 9.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             OnlineCover(work, model, Modifier.width(cover).aspectRatio(2f / 3f).clip(RoundedCornerShape(8.dp)))
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                Text(work.kind.label + " · " + work.source, color = colors.primary, maxLines = 1,
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(if (phone) 2.dp else 5.dp)) {
+                if (phone) Text(work.title, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(work.kind.label + " · " + work.source, color = if (phone) colors.onSurfaceVariant else colors.primary, maxLines = 1,
                     overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelMedium)
-                Text(work.title, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                if (work.subtitle.isNotBlank()) Text(work.subtitle, color = colors.onSurfaceVariant,
+                if (!phone) Text(work.title, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                if ((!phone || local == null) && work.subtitle.isNotBlank()) Text(work.subtitle, color = colors.onSurfaceVariant,
                     style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 if (local != null) {
                     val detail = local.position.takeIf { local.lastAt > 0L || local.durationMillis > 0L }
@@ -562,7 +570,7 @@ private fun OnlineLine(
                         else -> "有本机记录"
                     }
                     Text(label, color = colors.tertiary, style = MaterialTheme.typography.labelMedium,
-                        maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        maxLines = if (phone) 1 else 2, overflow = TextOverflow.Ellipsis)
                     if (hasLibraryAction && inline) WorkLocalAction(local, onLocal)
                 }
             }

@@ -21,6 +21,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
@@ -34,6 +35,7 @@ import dev.mangaflow.anime.player.AnimePlayerState
 import dev.mangaflow.platform.normalizeNfkc
 import dev.mangaflow.platform.windowsPlatform
 import dev.mangaflow.ui.MangaFormField
+import dev.mangaflow.ui.MediaCoverLoading
 import dev.mangaflow.ui.mangaMetricValueStyle
 import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionDialog
@@ -170,7 +172,8 @@ internal fun AnimeTimeJumpDialog(
                         textStyle = mangaMetricValueStyle(16.sp, 22.sp), singleLine = true, isError = error != null,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii, imeAction = ImeAction.Go),
                         keyboardActions = KeyboardActions(onGo = { confirm() }))
-                    Text(error ?: "也支持 时:分:秒，可精确到 0.1 秒", style = MaterialTheme.typography.bodySmall,
+                    val hint = if (preview && failed) "暂无预览画面，仍可跳转" else "也支持 时:分:秒，可精确到 0.1 秒"
+                    Text(error ?: hint, style = MaterialTheme.typography.bodySmall,
                         color = if (error != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
                     MotionButton(onClick = ::confirm, modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp),
                         enabled = request === shown && target != null) {
@@ -180,8 +183,9 @@ internal fun AnimeTimeJumpDialog(
                     if (preview) Box(Modifier.fillMaxWidth().height(126.dp), contentAlignment = Alignment.Center) {
                         val image = frame
                         if (image != null) Image(image, "目标位置预览", Modifier.fillMaxSize())
-                        else Text(if (failed) "暂无预览画面，仍可跳转" else "正在读取预览画面",
-                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        else MediaCoverLoading(Modifier.semantics {
+                            if (!failed) contentDescription = "正在读取预览画面"
+                        })
                     }
                 }
             }

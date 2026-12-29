@@ -32,6 +32,7 @@ import dev.mangaflow.ui.searchMatchText
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateMapOf
@@ -71,6 +72,7 @@ import dev.mangaflow.ui.browseTitleStyle
 import dev.mangaflow.ui.mangaCoverCard
 import dev.mangaflow.ui.rememberReadingMatches
 import dev.mangaflow.ui.readingTerms
+import dev.mangaflow.ui.CommentListSkeleton
 import dev.mangaflow.ui.CommunityDiscussionComment
 import dev.mangaflow.ui.LocalMangaWindow
 import dev.mangaflow.ui.QuietLoading
@@ -107,7 +109,7 @@ internal fun NovelCopyDiscussionSheet(book: NovelBook, account: CopyAccountRepos
     var feedback by remember(lifetime) { mutableStateOf<String?>(null) }
     var postError by remember(lifetime) { mutableStateOf<String?>(null) }
     val changedReplies = remember(lifetime) { mutableStateMapOf<String, Int>() }
-    val commentsList = rememberLazyListState()
+    val commentsList = key(lifetime) { rememberLazyListState() }
     val subject = remember(book.key, book.remoteUuid, book.url) {
         ReviewSource("copy", "拷贝", ReviewStatus.READY, book.url, subjectId = book.remoteUuid, supportsReplies = true)
     }
@@ -118,6 +120,17 @@ internal fun NovelCopyDiscussionSheet(book: NovelBook, account: CopyAccountRepos
         }
     }
     LaunchedEffect(lifetime) { load() }
+    val nearEnd by remember(commentsList) {
+        derivedStateOf {
+            val info = commentsList.layoutInfo
+            info.totalItemsCount > 0 &&
+                (info.visibleItemsInfo.lastOrNull()?.index ?: -1) >= info.totalItemsCount - 4
+        }
+    }
+    LaunchedEffect(lifetime, nearEnd, pages.items.size, composer) {
+        if (nearEnd && composer == null && pages.loaded && !pages.busy && pages.hasMore && pages.error == null)
+            load()
+    }
     LaunchedEffect(lifetime, profile?.username, observedVersion) {
         if (composer?.owner?.isCurrent(account) == false) {
             composer = null
@@ -127,7 +140,7 @@ internal fun NovelCopyDiscussionSheet(book: NovelBook, account: CopyAccountRepos
             feedback = "拷贝账号已切换，请重新编辑。"
         }
     }
-    DisposableEffect(lifetime) { onDispose { lifetime.close(); pages.cancel() } }
+    DisposableEffect(lifetime) { onDispose { lifetime.close(); pages.cancel(); postJob?.cancel() } }
 
     fun edit(reply: NovelComment?) {
         if (!lifetime.isOpen() || posting) return
@@ -240,7 +253,9 @@ internal fun NovelCopyDiscussionSheet(book: NovelBook, account: CopyAccountRepos
                             modifier = Modifier.padding(start = if (desktop) 44.dp else 36.dp)) { Text("回复") }
                     Spacer(Modifier.height(4.dp))
                 }
-                pagination(pages, "正在读取小说评论…", "暂无评论", waiting) { load() }
+                if (pages.items.isEmpty() && !pages.loaded && pages.error == null)
+                    item("comment:loading") { CommentListSkeleton() }
+                else pagination(pages, "正在读取小说评论…", "暂无评论", waiting) { load() }
             }
             if (!short || composer == null) {
                 Column(Modifier.fillMaxWidth().heightIn(max = LocalMangaWindow.current.height * .48f)
@@ -446,11 +461,14 @@ private fun CopyDiscussionComposer(account: AccountProfile?, composer: CommentCo
                 singleLine = false) { value -> if (value.length <= 2_000) onChange(value) }
             error?.let { Text(it, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                 color = colors.error, style = MaterialTheme.typography.bodySmall) }
-            if (count !in 3..200) Text(if (count < 3) "至少输入 3 个字" else "请删减 ${count - 200} 个字",
-                style = MaterialTheme.typography.labelSmall, color = if (count > 200) colors.error else colors.onSurfaceVariant)
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                Text("$count / 200", Modifier.weight(1f), color = if (count > 200) colors.error else colors.onSurfaceVariant,
+                val hint = when {
+                    count < 3 -> "至少输入 3 个字"
+                    count > 200 -> "请删减 ${count - 200} 个字"
+                    else -> "$count / 200"
+                }
+                Text(hint, Modifier.weight(1f), color = if (count > 200) colors.error else colors.onSurfaceVariant,
                     style = MaterialTheme.typography.labelSmall)
                 MotionTextButton(onClick = onCancel, enabled = !posting) { Text("取消") }
                 MotionButton(onClick = onSend, enabled = !posting && !rejected && count in 3..200) {

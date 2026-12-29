@@ -71,7 +71,7 @@ internal class ChapterDiscussionState(
     private val scope = CoroutineScope(parentScope.coroutineContext + lifetime)
     private var generation = 0L
     private var refreshJob: Job? = null
-    private var pageJob: Job? = null
+    private val pageJobs = mutableMapOf<String, Job>()
     private var started = false
 
     // A merged chapter may display a different edition while still having a confirmed
@@ -90,8 +90,7 @@ internal class ChapterDiscussionState(
         private set
     var refreshing by mutableStateOf(false)
         private set
-    var paging by mutableStateOf(false)
-        private set
+    val paging: Boolean get() = sources.any { it.busy }
 
     val hasMore: Boolean get() = sources.any(::canLoadMore)
 
@@ -127,8 +126,8 @@ internal class ChapterDiscussionState(
         started = true
         val version = ++generation
         refreshJob?.cancel()
-        pageJob?.cancel()
-        paging = false
+        pageJobs.values.forEach { it.cancel() }
+        pageJobs.clear()
         refreshing = true
         sources = sources.map { it.copy(busy = true, failedPage = null,
             source = it.source.copy(reviewsError = null)) }
@@ -142,34 +141,34 @@ internal class ChapterDiscussionState(
             } finally {
                 if (version == generation) {
                     refreshing = false
-                    sources = sources.map { it.copy(busy = false) }
+                    sources = sources.map { if (it.key in pageJobs) it else it.copy(busy = false) }
                 }
             }
         }
     }
 
     fun loadNext() {
-        if (refreshing || paging) return
-        val next = sources.filter(::canLoadMore).minByOrNull { it.source.reviews.size } ?: return
-        loadPage(next.key, next.source.nextPage ?: return)
+        // A slow association lookup must not hold back a ready Copy page, or vice versa.
+        sources.filter(::canLoadMore).forEach { next ->
+            next.source.nextPage?.let { loadPage(next.key, it) }
+        }
     }
 
     fun retry(sourceKey: String) {
-        if (refreshing || paging) return
-        val current = sources.firstOrNull { it.key == sourceKey } ?: return
+        val current = sources.firstOrNull { it.key == sourceKey && !it.busy } ?: return
         loadPage(sourceKey, current.failedPage ?: 0, forceRefresh = true)
     }
 
     private fun loadPage(sourceKey: String, page: Int, forceRefresh: Boolean = false) {
         val version = generation
-        paging = true
+        if (pageJobs[sourceKey]?.isActive == true) return
         updateSource(sourceKey) { it.copy(busy = true, failedPage = null,
             source = it.source.copy(reviewsError = null)) }
-        pageJob = scope.launch {
+        pageJobs[sourceKey] = scope.launch {
             try { fetchPage(sourceKey, page, version, forceRefresh) }
             finally {
                 if (version == generation) {
-                    paging = false
+                    pageJobs.remove(sourceKey)
                     updateSource(sourceKey) { it.copy(busy = false) }
                 }
             }
@@ -225,7 +224,7 @@ internal class ChapterDiscussionState(
         sources = sources.map { if (it.key == sourceKey) transform(it) else it }
     }
 
-    private fun canLoadMore(source: ReaderDiscussionSource): Boolean = source.loaded && !source.busy &&
+    private fun canLoadMore(source: ReaderDiscussionSource): Boolean = source.loaded && !source.busy && source.failedPage == null &&
         source.source.status == ReviewStatus.READY && source.source.reviewsError == null && source.source.nextPage != null
 
     suspend fun replies(source: ReviewSource, review: MangaReview, page: Int): ReviewPage {

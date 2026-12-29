@@ -29,6 +29,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -333,7 +334,7 @@ internal fun ChapterHistoryContent(manga: Manga, library: LibraryStore,
                         Icon(Icons.Outlined.Close, "关闭最近阅读", Modifier.size(18.dp))
                     }
                 }
-                if (stacked) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                if (stacked && desktop) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                     unfinishedAction()
                 }
             }
@@ -353,7 +354,7 @@ internal fun ChapterHistoryContent(manga: Manga, library: LibraryStore,
             BoxWithConstraints(Modifier.fillMaxWidth().padding(end = 12.dp, bottom = 4.dp)) {
                 val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
                 // Reserve the counter even while the index is working. Digits must not move the caret.
-                val beside = maxWidth >= 48.dp + 282.dp * scale
+                val beside = (desktop || !canNarrow) && maxWidth >= 48.dp + 282.dp * scale
                 val count = if (visible != null && records != null) "${visible.size} 条" else null
                 Row(Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically) {
@@ -367,13 +368,15 @@ internal fun ChapterHistoryContent(manga: Manga, library: LibraryStore,
                         openMatchKey = single, showKeyboardOnOpen = !desktop, acceptNumpadEnter = desktop,
                         showFindShortcut = shortcut,
                         placeholder = "章名、来源或 12-20")
+                    if (!desktop && canNarrow) ChoiceMenu(listOf("全部记录", "未到末页", "余页最少"),
+                        view, { view = it }, active, Modifier.widthIn(max = 108.dp))
                     if (beside) Box(Modifier.width(76.dp * scale), contentAlignment = Alignment.CenterEnd) {
                         if (count != null) Text(mangaNumberText(count), Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                             color = secondary, style = MaterialTheme.typography.labelMedium, maxLines = 1)
                     }
                 }
             }
-            if (canNarrow) CollectionTabs(listOf("全部记录", "未到末页", "余页最少"), view, { view = it },
+            if (desktop && canNarrow) CollectionTabs(listOf("全部记录", "未到末页", "余页最少"), view, { view = it },
                 modifier = Modifier.fillMaxWidth().padding(horizontal = if (embedded) 0.dp else 12.dp, vertical = 4.dp),
                 enabled = active)
         } else if (lead == null) header()

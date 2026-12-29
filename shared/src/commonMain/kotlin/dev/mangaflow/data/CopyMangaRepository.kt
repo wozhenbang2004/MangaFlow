@@ -15,6 +15,7 @@ import kotlinx.coroutines.IO
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -725,42 +726,28 @@ class CopyMangaRepository(
         val chapters = mutableListOf<Chapter>()
         val seen = hashSetOf<String>()
         val keys = groups.keys().asSequence().toList().sortedBy { if (it == "default") 0 else 1 }
-        for (groupId in keys) {
-            currentCoroutineContext().ensureActive()
+        val sections = keys.map { groupId ->
             segment(groupId)
             val group = groups.optJSONObject(groupId) ?: throw SourceException("章节分组数据不完整。", manga.sourceUrl)
             if (group.requiredText("path_word") != groupId) throw SourceException("章节分组标识不一致。", manga.sourceUrl)
             val groupName = group.text("name").ifBlank { if (groupId == "default") "正篇" else groupId }
-            var total = group.optInt("count", -1)
-            if (total !in 0..20_000) throw SourceException("章节数量无效。", manga.sourceUrl)
-            var offset = 0
-            while (offset < total) {
+            val count = group.optInt("count", -1)
+            if (count !in 0..20_000) throw SourceException("章节数量无效。", manga.sourceUrl)
+            CatalogGroup(groupId, groupName, count)
+        }
+        if (sections.sumOf { it.count } > 20_000) throw SourceException("章节数量无效。", manga.sourceUrl)
+        // Independent groups and page ranges can overlap. Only this owner merges and publishes the directory.
+        val reads = CatalogReads()
+        val ordered = coroutineScope {
+            sections.map { group ->
+                async { readCatalogGroup(manga, comicUuid, group, reads) }
+            }.awaitAll()
+        }
+        for (rows in ordered) {
+            for (row in rows) {
                 currentCoroutineContext().ensureActive()
-                val url = apiOrigin.newBuilder().addPathSegments("api/v3/comic").addPathSegment(mangaId)
-                    .addPathSegment("group").addPathSegment(groupId).addPathSegment("chapters")
-                    .addQueryParameter("limit", "100").addQueryParameter("offset", offset.toString()).build()
-                val page = catalogJson(url, "章节目录")
-                demandPublic(page)
-                val rows = page.optJSONArray("list") ?: throw SourceException("来源未返回章节清单。", manga.sourceUrl)
-                val pageTotal = page.optInt("total", -1)
-                if (page.optInt("offset", -1) != offset || pageTotal !in 1..20_000 ||
-                    rows.length() !in 1..100 || offset + rows.length() > pageTotal ||
-                    chapters.size + rows.length() > 20_000) {
-                    throw SourceException("来源章节目录为空或不完整，请稍后刷新。", manga.sourceUrl)
-                }
-                total = maxOf(total, pageTotal)
-                for (index in 0 until rows.length()) {
-                    currentCoroutineContext().ensureActive()
-                    val row = rows.optJSONObject(index) ?: throw SourceException("章节数据缺失。", manga.sourceUrl)
-                    val id = uuid(row.requiredText("uuid"), "章节")
-                    if (row.requiredText("comic_path_word") != mangaId ||
-                        row.requiredText("group_path_word") != groupId ||
-                        uuid(row.requiredText("comic_id"), "漫画") != comicUuid || !seen.add(id)) {
-                        throw SourceException("来源章节目录归属不一致或出现重复章节。", manga.sourceUrl)
-                    }
-                    chapters += Chapter(id, row.requiredText("name"), chapters.size, groupName)
-                }
-                offset += rows.length()
+                if (!seen.add(row.id)) throw SourceException("来源章节目录出现重复章节。", manga.sourceUrl)
+                chapters += row.copy(index = chapters.size)
             }
         }
         if (chapters.isEmpty()) throw SourceException("来源暂未返回可读章节，请稍后刷新或查看原站提示。", manga.sourceUrl)
@@ -772,6 +759,77 @@ class CopyMangaRepository(
             while (catalogCache.size > 24) catalogCache.remove(catalogCache.keys.first())
         }
         return catalog
+    }
+
+    private data class CatalogGroup(val id: String, val name: String, val count: Int)
+
+    private class CatalogReads {
+        val permits = Semaphore(8)
+        private val lock = SynchronizedObject()
+        private var remaining = 20_000
+
+        fun reserve(count: Int, manga: Manga) = synchronized(lock) {
+            if (count > remaining) throw SourceException("章节数量无效。", manga.sourceUrl)
+            remaining -= count
+        }
+    }
+
+    private suspend fun readCatalogGroup(
+        manga: Manga, comicUuid: String, group: CatalogGroup, reads: CatalogReads,
+    ): List<Chapter> {
+        val chapters = mutableListOf<Chapter>()
+        var expected = group.count
+        while (chapters.size < expected) {
+            val stop = minOf(expected, chapters.size + 800)
+            val pages = coroutineScope {
+                (chapters.size until stop step 100).map { start ->
+                    async { readCatalogSlice(manga, comicUuid, group, reads, start) }
+                }.awaitAll()
+            }
+            for ((total, rows) in pages) {
+                expected = maxOf(expected, total)
+                chapters.addAll(rows)
+            }
+        }
+        return chapters
+    }
+
+    // Even a short API page stays within its slice. Only the last slice can extend
+    // beyond a stale group count, using the total returned by the chapter endpoint.
+    private suspend fun readCatalogSlice(
+        manga: Manga, comicUuid: String, group: CatalogGroup, reads: CatalogReads, start: Int,
+    ): Pair<Int, List<Chapter>> {
+        val chapters = mutableListOf<Chapter>()
+        var total = group.count
+        do {
+            val offset = start + chapters.size
+            val limit = 100 - chapters.size
+            val url = apiOrigin.newBuilder().addPathSegments("api/v3/comic").addPathSegment(manga.id)
+                .addPathSegment("group").addPathSegment(group.id).addPathSegment("chapters")
+                .addQueryParameter("limit", limit.toString()).addQueryParameter("offset", offset.toString()).build()
+            val page = reads.permits.withPermit { catalogJson(url, "章节目录") }
+            demandPublic(page)
+            val rows = page.optJSONArray("list") ?: throw SourceException("来源未返回章节清单。", manga.sourceUrl)
+            val pageTotal = page.optInt("total", -1)
+            if (page.optInt("offset", -1) != offset || pageTotal !in 1..20_000 ||
+                rows.length() !in 1..100 || offset + rows.length() > pageTotal) {
+                throw SourceException("来源章节目录为空或不完整，请稍后刷新。", manga.sourceUrl)
+            }
+            total = maxOf(total, pageTotal)
+            val count = minOf(rows.length(), limit)
+            reads.reserve(count, manga)
+            for (index in 0 until count) {
+                currentCoroutineContext().ensureActive()
+                val row = rows.optJSONObject(index) ?: throw SourceException("章节数据缺失。", manga.sourceUrl)
+                val id = uuid(row.requiredText("uuid"), "章节")
+                if (row.requiredText("comic_path_word") != manga.id || row.requiredText("group_path_word") != group.id ||
+                    uuid(row.requiredText("comic_id"), "漫画") != comicUuid) {
+                    throw SourceException("来源章节目录归属不一致。", manga.sourceUrl)
+                }
+                chapters += Chapter(id, row.requiredText("name"), offset + index, group.name)
+            }
+        } while (chapters.size < 100 && start + chapters.size < total)
+        return total to chapters
     }
 
     private fun envelope(response: SourceResponse, url: HttpUrl, label: String): Any {

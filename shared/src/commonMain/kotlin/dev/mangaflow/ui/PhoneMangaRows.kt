@@ -72,16 +72,16 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withTimeoutOrNull
 
-internal val PhoneSearchCoverHeight = 102.dp
-internal val PhoneSearchCoverFrame = Modifier.size(70.dp, PhoneSearchCoverHeight)
+internal val PhoneSearchCoverFrame = Modifier.size(54.dp, 80.dp)
 
 @Composable
 internal fun PhoneSearchWait(show: Boolean, modifier: Modifier) {
     val ink = MaterialTheme.colorScheme.onSurface.copy(alpha = .07f)
     Column(modifier.fillMaxWidth().clearAndSetSemantics { contentDescription = "正在查找漫画" },
-        verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        repeat(2) {
-            Row(Modifier.fillMaxWidth().padding(6.dp), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+        verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        repeat(3) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Spacer(PhoneSearchCoverFrame.then(if (show) Modifier.background(ink, RoundedCornerShape(8.dp)) else Modifier))
                 if (show) Column(Modifier.weight(1f).padding(top = 7.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     for (length in listOf(.78f, .42f, .58f)) {
@@ -93,22 +93,37 @@ internal fun PhoneSearchWait(show: Boolean, modifier: Modifier) {
     }
 }
 
-/** A direct source, a tag alignment and an exact local continuation are three different actions. */
+/** Keep aligned sources reachable from the same picker without duplicating a direct hit. */
 @Composable
 internal fun PhoneSearchActions(
     manga: Manga, direct: List<Manga>, aligned: List<Manga>, tagSearch: Boolean,
-    onSource: ((List<Manga>) -> Unit)?, resume: (@Composable () -> Unit)?,
-    namedSearchSources: Boolean = false,
+    onSource: ((List<Manga>) -> Unit)?,
 ) {
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        if (direct.isEmpty() && aligned.isEmpty() || onSource == null) {
-            MangaBrowseSource(manga, Modifier.weight(1f))
-        } else {
-            val showNames = namedSearchSources || direct.size + aligned.size <= 2
-            SearchSourceMarks(direct, Modifier.weight(1f), onSource, aligned, tagSearch, labelEachSource = showNames)
-        }
-        resume?.invoke()
+    if (direct.isEmpty() && aligned.isEmpty() || onSource == null) {
+        MangaBrowseSource(manga, Modifier.fillMaxWidth())
+        return
+    }
+    val matches = remember(direct, aligned) { (direct + aligned).distinctBy(::federatedMangaIdentity) }
+    val first = matches.first()
+    val name = first.sourceName.ifBlank { sourceDisplayName(first.sourceId) }
+    val label = if (matches.size > 1) "选择正文来源" else "打开正文来源"
+    val touch = remember(manga.id) { MutableInteractionSource() }
+    Row(Modifier.heightIn(min = 48.dp).widthIn(min = 48.dp)
+        .clickable(interactionSource = touch, indication = null, role = Role.Button,
+            onClickLabel = label, onClick = { onSource(matches) })
+        .motionPress(touch, pressedScale = .98f)
+        .semantics(mergeDescendants = true) {
+            contentDescription = listOfNotNull(name, when {
+                direct.isEmpty() -> "已核对同一作品"
+                tagSearch -> "标签命中"
+                else -> null
+            }, if (matches.size > 1) "共 ${matches.size} 个条目" else null).joinToString("，")
+        }, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        ChapterSourceLogo(first.sourceId, name, Modifier.size(14.dp), muted = true)
+        Text(name, Modifier.weight(1f, fill = false), color = MaterialTheme.colorScheme.onSurfaceVariant,
+            style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        if (matches.size > 1) Text("+${matches.size - 1}", style = MaterialTheme.typography.labelMedium,
+            maxLines = 1, color = MaterialTheme.colorScheme.primary)
     }
 }
 

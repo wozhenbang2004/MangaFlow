@@ -58,10 +58,8 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 private const val SOURCE_LIMIT = 18
-private const val FIRST_SOURCES = 2
-// Reserve room for a first answer from every section, even when extra catalogues are slow.
-private val onlineRequests = Semaphore(6)
-private val extraRequests = Semaphore(2)
+// Allow the full set of enabled public catalogues to start together across the four sections.
+private val onlineRequests = Semaphore(16)
 
 private fun OnlineWork.sameResult(other: OnlineWork): Boolean = when (this) {
     is OnlineWork.Comic -> other is OnlineWork.Comic && manga.sameTodayEdition(other.manga)
@@ -201,8 +199,7 @@ private class OnlineSection(val kind: TodayKind) {
         val requested = linkedSetOf<String>()
         val running = mutableSetOf<String>()
         val answers = linkedMapOf<String, OnlineAnswer>()
-        // Never substitute a third provider for one revoked after submission.
-        val initial = sources.filterNot { it.manual }.take(FIRST_SOURCES).filterNot { it.id in revoked }
+        val initial = sources.filterNot { it.manual || it.id in revoked }
         val interrupted = OnlineAnswer(problem = "查询已暂停，点按重试")
         if (previous != null) {
             val old = previous.sources.filter { it.requested }
@@ -281,8 +278,7 @@ private class OnlineSection(val kind: TodayKind) {
                     running += source.id
                     tasks[source.id] = launch {
                         val refresh = retry || attempt > 0
-                        val answer = if (source === initial.firstOrNull()) source.request(query, SOURCE_LIMIT, refresh)
-                            else extraRequests.withPermit { source.request(query, SOURCE_LIMIT, refresh) }
+                        val answer = source.request(query, SOURCE_LIMIT, refresh)
                         currentCoroutineContext().ensureActive()
                         if (source.id in revoked) return@launch
                         tasks.remove(source.id)

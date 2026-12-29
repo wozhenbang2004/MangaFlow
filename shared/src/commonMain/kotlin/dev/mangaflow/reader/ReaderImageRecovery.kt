@@ -7,10 +7,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -25,7 +24,6 @@ import androidx.compose.material.icons.outlined.MoreHoriz
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -86,6 +84,7 @@ import dev.mangaflow.storage.downloadRetryDelayMillis
 import kotlinx.atomicfu.locks.synchronized
 import dev.mangaflow.ui.ChapterSourceLogo
 import dev.mangaflow.ui.motion.MotionBusyIndicator
+import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.MangaMotion
@@ -307,6 +306,38 @@ internal fun ReaderWaitCaption(startedAt: TimeMark, waiting: Boolean, color: Col
     if (seconds > 0) Text("${seconds}秒", fontSize = 11.sp, color = color, maxLines = 1)
 }
 
+/** Keep the reading canvas clear. The progress ring is also the cancel target.
+ * A screen reader can still query the real stage, location and transfer counters. */
+@Composable
+private fun ReaderPendingImage(
+    foreground: Color, label: String, startedAt: TimeMark, transfer: DownloadProgress?, onStop: () -> Unit,
+) {
+    val expected = transfer?.let { live -> live.expectedBytes?.takeIf { it > 0L && live.receivedBytes in 0L..it } }
+    val fraction = if (transfer != null && expected != null && transfer.phase == DownloadPhase.TRANSFERRING &&
+        transfer.activePages == 1 && transfer.waitingReason == null)
+        (transfer.receivedBytes.toDouble() / expected).toFloat() else null
+    val status = if (transfer == null) label else buildString {
+        append(label)
+        append("，").append(transfer.waitingReason?.label ?: transfer.phase.label)
+        if (transfer.receivedBytes > 0L) {
+            append("，").append(readerTransferBytes(transfer.receivedBytes))
+            expected?.let { append(" / ").append(readerTransferBytes(it)) }
+        }
+    }
+    MotionIconButton(onClick = onStop, modifier = Modifier.size(48.dp)) {
+        Box(Modifier.semantics {
+            val seconds = startedAt.elapsedNow().inWholeSeconds
+            contentDescription = status + (if (seconds > 0L) "，已等待 ${seconds} 秒" else "") + "，停止等待"
+        }, contentAlignment = Alignment.Center) {
+            val ink = foreground.copy(alpha = .68f)
+            if (fraction == null) MotionBusyIndicator(Modifier.size(26.dp), color = ink, strokeWidth = 1.6.dp)
+            else MotionBusyIndicator(progress = { fraction }, modifier = Modifier.size(26.dp),
+                color = ink, strokeWidth = 1.6.dp, trackColor = foreground.copy(alpha = .12f))
+            Icon(Icons.Outlined.Close, null, Modifier.size(12.dp), tint = ink)
+        }
+    }
+}
+
 /** Adapt existing page-local recovery; disclose alternatives only for slow/failed waits. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -336,10 +367,9 @@ internal fun ReaderImageRecovery(
     onReturnChapter: (() -> Unit)? = null,
 ) {
     // Multiple editions from one provider must be selected explicitly, not guessed.
-    val expanded = !pending || slow
-    val direct = remember(alternatives, index, expanded) {
+    val direct = remember(alternatives, index, pending) {
         when {
-            !expanded -> emptyList()
+            pending -> emptyList()
             index != null -> alternatives.take(2) // Opens explicit artwork confirmation.
             else -> alternatives.groupBy { it.sourceId }.values.mapNotNull { it.singleOrNull() }.take(2)
         }
@@ -353,109 +383,108 @@ internal fun ReaderImageRecovery(
         .then(scroll)
         .padding(horizontal = 10.dp, vertical = 8.dp),
         horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(3.dp)) {
-        val liveTransfer = transferProgress?.takeIf { pending && attempt.acceptsResult }
-        val byteFraction = if (index != null && liveTransfer?.phase == DownloadPhase.TRANSFERRING &&
-            liveTransfer.activePages == 1 && liveTransfer.waitingReason == null) {
-            liveTransfer.expectedBytes?.takeIf { it > 0L && liveTransfer.receivedBytes in 0L..it }
-                ?.let { (liveTransfer.receivedBytes.toDouble() / it).toFloat() }
-        } else null
-        val transferStage = liveTransfer?.let { transfer ->
-            val expected = transfer.expectedBytes?.takeIf { it > 0L && it >= transfer.receivedBytes }
-            (transfer.waitingReason?.label ?: transfer.phase.label) + if (transfer.receivedBytes > 0L)
-                " · " + readerTransferBytes(transfer.receivedBytes) + (expected?.let { " / ${readerTransferBytes(it)}" } ?: "")
-            else ""
-        } ?: stage
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-            if (pending && byteFraction == null) MotionBusyIndicator(Modifier.size(14.dp), color = foreground.copy(alpha = .65f), strokeWidth = 1.5.dp)
-            Text(if (pending) transferStage else readerPageErrorLabel(failure),
-                fontSize = 14.sp, lineHeight = 19.sp, fontWeight = FontWeight.Medium,
+        val location = if (index == null) chapterTitle?.takeIf { it.isNotBlank() } ?: "当前章节"
+            else if (pageCount > 0) "第 ${index + 1} / $pageCount 页"
+            else "第 ${index + 1} 页"
+        val origin = listOf(location, sourceName).filter { it.isNotBlank() }.joinToString(" · ")
+        if (pending) {
+            ReaderPendingImage(foreground, "$origin，$stage", startedAt,
+                transferProgress?.takeIf { attempt.acceptsResult }, onStop)
+            if (slow) FlowRow(horizontalArrangement = Arrangement.Center) {
+                MotionIconButton(onRetry, Modifier.size(48.dp)) {
+                    Icon(Icons.Outlined.Refresh, if (index == null) "重新读取" else "重试本页",
+                        Modifier.size(20.dp), tint = foreground)
+                }
+                if (index != null && alternatives.isNotEmpty() && onRepairPage != null)
+                    MotionIconButton(onRepairPage, Modifier.size(48.dp)) {
+                        Icon(Icons.Outlined.Check, "补此页", Modifier.size(19.dp), tint = foreground)
+                    }
+                if (alternatives.isNotEmpty()) MotionIconButton({ onMore(moreAnchor) },
+                    Modifier.size(48.dp).onGloballyPositioned { coordinates ->
+                        val point = coordinates.localToScreen(Offset.Zero)
+                        if (point.isSpecified) moreAnchor = Rect(point, Size(coordinates.size.width.toFloat(),
+                            coordinates.size.height.toFloat()))
+                    }) {
+                    Icon(Icons.Outlined.MoreHoriz, "选择来源", Modifier.size(19.dp), tint = foreground)
+                }
+                MotionIconButton(onControls, Modifier.size(48.dp)) {
+                    Icon(Icons.Outlined.Tune, "显示阅读工具", Modifier.size(19.dp), tint = foreground)
+                }
+                if (index == null && returnChapter != null && onReturnChapter != null)
+                    MotionIconButton(onReturnChapter, Modifier.size(48.dp)) {
+                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, "返回 $returnChapter", Modifier.size(19.dp), tint = foreground)
+                    }
+            }
+        } else {
+            Text(readerPageErrorLabel(failure), fontSize = 14.sp, lineHeight = 19.sp, fontWeight = FontWeight.Medium,
                 color = foreground, maxLines = 2, overflow = TextOverflow.Ellipsis)
-        }
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            val location = if (index == null) chapterTitle?.takeIf { it.isNotBlank() } ?: "当前章节"
-                else if (pageCount > 0) "第 ${index + 1} / $pageCount 页"
-                else "第 ${index + 1} 页"
-            Text(listOf(location, sourceName).filter { it.isNotBlank() }.joinToString(" · "),
-                modifier = Modifier.weight(1f, fill = false), fontSize = 11.sp,
-                color = foreground.copy(alpha = .64f), maxLines = 1,
+            Text(origin, fontSize = 11.sp, color = foreground.copy(alpha = .64f), maxLines = 1,
                 overflow = TextOverflow.Ellipsis)
-            if (pending) ReaderWaitCaption(startedAt, true, foreground.copy(alpha = .64f))
-        }
-        if (!pending && attempt.acceptsResult) dev.mangaflow.ui.RecoveryHint(active = true, tint = foreground.copy(alpha = .78f))
-        if (byteFraction != null) LinearProgressIndicator(progress = { byteFraction },
-            modifier = Modifier.width(188.dp).padding(vertical = 5.dp).height(3.dp)
-                .semantics { contentDescription = "当前页传输进度" },
-            color = foreground.copy(alpha = .72f), trackColor = foreground.copy(alpha = .11f))
-        FlowRow(horizontalArrangement = Arrangement.Center, verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            if (expanded) MotionTextButton(onClick = onRetry,
-                colors = ButtonDefaults.textButtonColors(containerColor = foreground.copy(alpha = .08f))) {
-                Icon(Icons.Outlined.Refresh, null, Modifier.size(16.dp), tint = foreground)
-                Spacer(Modifier.width(5.dp))
-                Text(if (index == null) "重新读取" else "重试本页", fontSize = 12.sp, color = foreground)
-            }
-            if (index != null && expanded && alternatives.isNotEmpty() && onRepairPage != null)
-                MotionTextButton(onClick = onRepairPage) {
-                    Icon(Icons.Outlined.Check, null, Modifier.size(15.dp), tint = foreground)
+            if (attempt.acceptsResult) dev.mangaflow.ui.RecoveryHint(active = true, tint = foreground.copy(alpha = .78f))
+            FlowRow(horizontalArrangement = Arrangement.Center, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                MotionTextButton(onClick = onRetry,
+                    colors = ButtonDefaults.textButtonColors(containerColor = foreground.copy(alpha = .08f))) {
+                    Icon(Icons.Outlined.Refresh, null, Modifier.size(16.dp), tint = foreground)
                     Spacer(Modifier.width(5.dp))
-                    Text("补此页", fontSize = 12.sp, color = foreground)
+                    Text(if (index == null) "重新读取" else "重试本页", fontSize = 12.sp, color = foreground)
                 }
-            MotionTextButton(onClick = onControls, modifier = if (desktop) Modifier else Modifier.size(48.dp)) {
-                Icon(Icons.Outlined.Tune, if (desktop) null else "显示阅读工具", Modifier.size(16.dp), tint = foreground)
-                if (desktop) {
-                    Spacer(Modifier.width(5.dp))
-                    Text("阅读工具", fontSize = 12.sp, color = foreground)
-                }
-            }
-            if (pending) MotionTextButton(onClick = onStop, modifier = if (desktop) Modifier else Modifier.size(48.dp)) {
-                Icon(Icons.Outlined.Close, if (desktop) null else "停止等待", Modifier.size(16.dp), tint = foreground.copy(alpha = .65f))
-                if (desktop) {
-                    Spacer(Modifier.width(5.dp))
-                    Text("停止等待", fontSize = 12.sp, color = foreground)
-                }
-            }
-        }
-        if (expanded && index == null && returnChapter != null && onReturnChapter != null) {
-            MotionTextButton(onClick = onReturnChapter) {
-                Icon(Icons.AutoMirrored.Rounded.ArrowBack, null, Modifier.size(16.dp), tint = foreground)
-                Spacer(Modifier.width(6.dp))
-                Text("返回 $returnChapter", color = foreground, fontSize = 13.sp,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
-        }
-        if (expanded && alternatives.isNotEmpty()) {
-            FlowRow(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center,
-                verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                for (variant in direct) {
-                    MotionTextButton(onClick = { onSwitch(variant) }) {
-                        ChapterSourceLogo(variant.sourceId, variant.sourceName, Modifier.size(17.dp))
+                if (index != null && alternatives.isNotEmpty() && onRepairPage != null)
+                    MotionTextButton(onClick = onRepairPage) {
+                        Icon(Icons.Outlined.Check, null, Modifier.size(15.dp), tint = foreground)
                         Spacer(Modifier.width(5.dp))
-                        Text(variant.sourceName, fontSize = 11.sp, maxLines = 1, color = foreground,
-                            overflow = TextOverflow.Ellipsis)
-                        val standby = readySourceVariants[variant.storageId]?.takeIf { prepared ->
-                            index != null && pageCount > 0 && prepared.totalPages != null && prepared.totalPages > 0 &&
-                                prepared.targetPageIndex == approximateReaderPage(index, pageCount, prepared.totalPages)
-                        }
-                        if (standby != null) {
-                            val target = standby.targetPageIndex
-                            Spacer(Modifier.width(3.dp))
-                            Icon(Icons.Outlined.Check, "备用已预热" +
-                                (target?.let { "，约第 ${it + 1} 页" } ?: "") + "；确认相同画面后补当前页",
-                                Modifier.size(12.dp), tint = foreground.copy(alpha = .65f))
-                        }
+                        Text("补此页", fontSize = 12.sp, color = foreground)
+                    }
+                MotionTextButton(onClick = onControls, modifier = if (desktop) Modifier else Modifier.size(48.dp)) {
+                    Icon(Icons.Outlined.Tune, if (desktop) null else "显示阅读工具", Modifier.size(16.dp), tint = foreground)
+                    if (desktop) {
+                        Spacer(Modifier.width(5.dp))
+                        Text("阅读工具", fontSize = 12.sp, color = foreground)
                     }
                 }
-                if (hasMore || index != null) MotionTextButton(onClick = { onMore(moreAnchor) },
-                    modifier = Modifier.onGloballyPositioned { coordinates ->
-                        val point = coordinates.localToScreen(Offset.Zero)
-                        if (point.isSpecified) moreAnchor = Rect(point,
-                            Size(coordinates.size.width.toFloat(), coordinates.size.height.toFloat()))
-                    }) {
-                    Icon(Icons.Outlined.MoreHoriz, null, Modifier.size(17.dp), tint = foreground)
-                    Text(if (index == null) "更多源" else "整章来源", fontSize = 11.sp, color = foreground)
+            }
+            if (index == null && returnChapter != null && onReturnChapter != null) {
+                MotionTextButton(onClick = onReturnChapter) {
+                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, null, Modifier.size(16.dp), tint = foreground)
+                    Spacer(Modifier.width(6.dp))
+                    Text("返回 $returnChapter", color = foreground, fontSize = 13.sp,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
-            Text(if (index == null) "换源按相近进度续读，分图可能不同" else "点来源对齐单页 · 附近位置仅为估算", fontSize = 10.sp,
-                color = foreground.copy(alpha = .55f), maxLines = 2)
+            if (alternatives.isNotEmpty()) {
+                FlowRow(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center,
+                    verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                    for (variant in direct) {
+                        MotionTextButton(onClick = { onSwitch(variant) }) {
+                            ChapterSourceLogo(variant.sourceId, variant.sourceName, Modifier.size(17.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text(variant.sourceName, fontSize = 11.sp, maxLines = 1, color = foreground,
+                                overflow = TextOverflow.Ellipsis)
+                            val standby = readySourceVariants[variant.storageId]?.takeIf { prepared ->
+                                index != null && pageCount > 0 && prepared.totalPages != null && prepared.totalPages > 0 &&
+                                    prepared.targetPageIndex == approximateReaderPage(index, pageCount, prepared.totalPages)
+                            }
+                            if (standby != null) {
+                                val target = standby.targetPageIndex
+                                Spacer(Modifier.width(3.dp))
+                                Icon(Icons.Outlined.Check, "备用已预热" +
+                                    (target?.let { "，约第 ${it + 1} 页" } ?: "") + "；确认相同画面后补当前页",
+                                    Modifier.size(12.dp), tint = foreground.copy(alpha = .65f))
+                            }
+                        }
+                    }
+                    if (hasMore || index != null) MotionTextButton(onClick = { onMore(moreAnchor) },
+                        modifier = Modifier.onGloballyPositioned { coordinates ->
+                            val point = coordinates.localToScreen(Offset.Zero)
+                            if (point.isSpecified) moreAnchor = Rect(point,
+                                Size(coordinates.size.width.toFloat(), coordinates.size.height.toFloat()))
+                        }) {
+                        Icon(Icons.Outlined.MoreHoriz, null, Modifier.size(17.dp), tint = foreground)
+                        Text(if (index == null) "更多源" else "整章来源", fontSize = 11.sp, color = foreground)
+                    }
+                }
+                Text(if (index == null) "换源按相近进度续读，分图可能不同" else "点来源对齐单页 · 附近位置仅为估算", fontSize = 10.sp,
+                    color = foreground.copy(alpha = .55f), maxLines = 2)
+            }
         }
     }
 }

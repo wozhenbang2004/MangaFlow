@@ -45,9 +45,7 @@ import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.imagePlatformContext
 import dev.mangaflow.ui.MediaDetailTitle
 import dev.mangaflow.ui.MediaCoverLoading
-import dev.mangaflow.ui.MediaCoverFallback
 import dev.mangaflow.ui.MediaCoverRetry
-import dev.mangaflow.ui.MediaCoverSection
 import dev.mangaflow.ui.mediaCoverUsable
 import dev.mangaflow.ui.MediaDetailSynopsis
 import dev.mangaflow.ui.glass.mangaHazeSource
@@ -161,12 +159,9 @@ internal class AnimeDetailArt(
 @Composable
 internal fun AnimeDetailArt.Placeholder(title: String, active: Boolean, modifier: Modifier = Modifier) {
     Box(modifier, contentAlignment = Alignment.Center) {
-        if (retry == null && visible) MediaCoverLoading()
-        else {
-            MediaCoverFallback(title, MediaCoverSection.ANIME)
-            if (retry != null) MediaCoverRetry(Modifier.align(Alignment.BottomEnd), title,
-                enabled = active, onRetry = retry)
-        }
+        MediaCoverLoading()
+        if (retry != null) MediaCoverRetry(Modifier.align(Alignment.BottomEnd), title,
+            enabled = active, onRetry = retry)
     }
 }
 

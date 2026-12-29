@@ -40,6 +40,7 @@ import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Logout
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.PersonOutline
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.Search
@@ -750,10 +751,11 @@ private fun SteamPreviewImage(item: SteamWallpaperItem, modifier: Modifier) {
     var failed by remember(item.id, item.previewUrl) { mutableStateOf(false) }
     Box(modifier.clip(RoundedCornerShape(12.dp)).background(colors.surfaceContainerHigh), contentAlignment = Alignment.Center) {
         if (item.previewUrl.isNullOrBlank() || failed) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(if (failed) "预览图未能载入" else "此壁纸暂无预览图", style = MaterialTheme.typography.bodyMedium,
-                    color = colors.onSurfaceVariant)
-                if (failed) MotionTextButton(onClick = { failed = false }) { Text("重新载入") }
+            MediaCoverLoading(Modifier.semantics {
+                contentDescription = if (failed) "预览图未能载入" else "此壁纸暂无预览图"
+            })
+            if (failed) MotionIconButton(onClick = { failed = false }, modifier = Modifier.size(48.dp), tooltip = "重新载入预览图") {
+                Icon(Icons.Outlined.Refresh, "重新载入预览图", Modifier.size(20.dp), tint = colors.onSurface)
             }
         } else AsyncImage(model = item.previewUrl, contentDescription = item.title + "，创意工坊预览",
             contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize(), onError = { failed = true })

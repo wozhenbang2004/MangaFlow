@@ -49,8 +49,14 @@ internal class WebDavOverwriteReview(
 )
 
 internal data class WebDavCompanionDocument(val payload: String?, val etag: String?) {
-    val writable: Boolean get() = payload == null || etag != null
+    val version = WebDavCompanionVersion(payload != null, etag)
 }
+
+internal class WebDavCompanionVersion(val exists: Boolean, val etag: String?) {
+    val writable: Boolean get() = !exists || etag != null
+}
+
+internal class WebDavCompanionConflict : IllegalStateException("另一设备已更新远端记录，请重新比较。")
 
 /** The same bounded HTTPS WebDAV protocol on every platform, with an OS-protected secret. */
 class WebDavBackupStore(private val context: PlatformContext) {
@@ -306,43 +312,57 @@ class WebDavBackupStore(private val context: PlatformContext) {
             throw ReadingBackupFailure("WebDAV 连接已更改，请重新读取。")
     }
 
-    /** A separately named document under the saved WebDAV directory, bounded by the backup transport. */
-    internal suspend fun readCompanion(name: String, snapshot: WebDavTransferSnapshot,
-        sharedDirectory: Boolean = false): WebDavCompanionDocument = withContext(Dispatchers.IO) {
-        checkCompanionConnection(snapshot)
-        val credentials = snapshot.config to snapshot.password
-        val base = normalizeEndpoint(snapshot.config.endpoint)
-        val client = transferClient(snapshot.route)
-        try {
-            val url = buildUrl(base, companionPath(snapshot, name, sharedDirectory))
-            val response = execute(client, requestBuilder(url, credentials).get()
-                .header("Accept", "application/json").build(), "读取 WebDAV 记录")
-            checkCompanionConnection(snapshot)
-            if (response.code == 404) return@withContext WebDavCompanionDocument(null, null)
-            ensureSuccessful(response, "读取 WebDAV 记录")
-            check(response.bytes.isNotEmpty()) { "远端记录为空，请检查服务器文件。" }
-            WebDavCompanionDocument(response.text(), strongETag(response))
-        } finally { client.close() }
-    }
-
     private fun strongETag(response: NetworkResponse): String? = response.header("ETag")?.trim()?.takeIf { value ->
         value.length in 2..512 && value.first() == '"' && value.last() == '"' &&
             value.drop(1).dropLast(1).all { it.code >= 33 && it.code != 127 && it != '"' }
     }
 
-    /** Require the exact reviewed strong ETag, or reserve a previously missing filename. */
+    internal suspend fun readCompanion(name: String, snapshot: WebDavTransferSnapshot,
+        sharedDirectory: Boolean = false): WebDavCompanionDocument =
+        withCompanionSession(name, snapshot, sharedDirectory) { read() }
+
     internal suspend fun writeCompanion(name: String, payload: String, expected: WebDavCompanionDocument,
-        snapshot: WebDavTransferSnapshot, sharedDirectory: Boolean = false): Unit = withContext(Dispatchers.IO) {
-        check(expected.writable) { "WebDAV 服务器未提供可安全核对的记录版本，请检查服务器设置。" }
-        val bytes = payload.encodeToByteArray()
-        require(bytes.isNotEmpty() && bytes.size <= MAX_BACKUP_BYTES) { "记录为空或超过 8 MiB，已停止上传。" }
-        checkCompanionConnection(snapshot)
-        val credentials = snapshot.config to snapshot.password
-        val path = companionPath(snapshot, name, sharedDirectory)
-        val base = normalizeEndpoint(snapshot.config.endpoint)
+        snapshot: WebDavTransferSnapshot, sharedDirectory: Boolean = false) =
+        withCompanionSession(name, snapshot, sharedDirectory) { write(payload, expected.version) }
+
+    /** Keep one route, document and connection pool for a conditional write and its receipt. */
+    internal suspend fun <T> withCompanionSession(name: String, snapshot: WebDavTransferSnapshot,
+        sharedDirectory: Boolean, action: suspend CompanionSession.() -> T): T = withContext(Dispatchers.IO) {
         val client = transferClient(snapshot.route)
         try {
-            if (expected.payload == null && !sharedDirectory) path.dropLast(1).indices.forEach { index ->
+            CompanionSession(name, snapshot, sharedDirectory, client).action()
+        } finally { client.close() }
+    }
+
+    internal inner class CompanionSession(
+        name: String,
+        private val snapshot: WebDavTransferSnapshot,
+        private val sharedDirectory: Boolean,
+        private val client: NetworkClient,
+    ) {
+        private val credentials = snapshot.config to snapshot.password
+        private val base = normalizeEndpoint(snapshot.config.endpoint)
+        private val path = companionPath(snapshot, name, sharedDirectory)
+
+        suspend fun read(): WebDavCompanionDocument {
+            checkCompanionConnection(snapshot)
+            val response = execute(client, requestBuilder(buildUrl(base, path), credentials).get()
+                .header("Accept", "application/json").build(), "读取 WebDAV 记录")
+            checkCompanionConnection(snapshot)
+            if (response.code == 404) return WebDavCompanionDocument(null, null)
+            ensureSuccessful(response, "读取 WebDAV 记录")
+            check(response.code == 200 && response.header("Content-Range") == null && response.bytes.isNotEmpty()) {
+                "远端记录为空或响应不完整，请重新读取。"
+            }
+            return WebDavCompanionDocument(response.text(), strongETag(response))
+        }
+
+        /** Require the exact reviewed strong ETag, or reserve a previously missing filename. */
+        suspend fun write(payload: String, expected: WebDavCompanionVersion) {
+            check(expected.writable) { "WebDAV 服务器未提供可安全核对的记录版本，请检查服务器设置。" }
+            val bytes = payload.encodeToByteArray()
+            require(bytes.isNotEmpty() && bytes.size <= MAX_BACKUP_BYTES) { "记录为空或超过 8 MiB，已停止上传。" }
+            if (!expected.exists && !sharedDirectory) path.dropLast(1).indices.forEach { index ->
                 checkCompanionConnection(snapshot)
                 val url = buildUrl(base, path.take(index + 1), collection = true)
                 val response = execute(client, requestBuilder(url, credentials)
@@ -352,12 +372,12 @@ class WebDavBackupStore(private val context: PlatformContext) {
             checkCompanionConnection(snapshot)
             val request = requestBuilder(buildUrl(base, path), credentials)
                 .method("PUT", RequestBody(bytes, "application/json; charset=utf-8"))
-            if (expected.payload == null) request.header("If-None-Match", "*")
+            if (!expected.exists) request.header("If-None-Match", "*")
             else request.header("If-Match", requireNotNull(expected.etag))
             val response = execute(client, request.build(), "写入 WebDAV 记录")
-            check(response.code != 412) { "另一设备已更新远端记录，请重新比较。" }
+            if (response.code == 412) throw WebDavCompanionConflict()
             ensureSuccessful(response, "写入 WebDAV 记录")
-        } finally { client.close() }
+        }
     }
 
     private fun companionPath(snapshot: WebDavTransferSnapshot, name: String, sharedDirectory: Boolean): List<String> {

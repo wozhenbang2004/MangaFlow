@@ -147,7 +147,7 @@ internal fun Modifier.commentEntrance(anchor: Rect?, fromBottom: Boolean, visibl
     LaunchedEffect(visible, motion) {
         val end = if (visible) 1f else 0f
         if (motion && anchor != null) progress.animateTo(end,
-            tween(if (visible) MangaMotion.Enter + MangaMotion.Quick else MangaMotion.Exit,
+            tween(if (visible) MangaMotion.Content else MangaMotion.Exit,
                 easing = if (visible) MangaMotion.EnterEasing else MangaMotion.ExitEasing))
         else progress.snapTo(end)
     }
@@ -175,7 +175,7 @@ internal fun rememberCommentArrival(owner: Any, ready: Boolean): State<Float> {
     LaunchedEffect(arrival, ready, motion) {
         if (!motion) arrival.snapTo(1f)
         else if (ready && arrival.value < 1f) arrival.animateTo(1f,
-            tween(MangaMotion.Enter + MangaMotion.Content, easing = androidx.compose.animation.core.LinearEasing))
+            tween(MangaMotion.Content, easing = androidx.compose.animation.core.LinearEasing))
     }
     return arrival.asState()
 }
@@ -185,8 +185,8 @@ internal fun Modifier.commentEntry(index: Int, arrival: State<Float>): Modifier 
     return graphicsLayer {
         val fraction = ((arrival.value - index * .085f) / .745f).coerceIn(0f, 1f)
         val rest = 1f - MangaMotion.EnterEasing.transform(fraction)
-        translationY = rest * 18.dp.toPx()
-        alpha = 1f - rest * .68f
+        translationY = rest * 6.dp.toPx()
+        alpha = 1f - rest * .24f
     }
 }
 
@@ -297,10 +297,10 @@ internal fun CommunityPanel(
     }
     val sourcesById = remember(sources) { sources.associateBy { it.id } }
     var clusters by remember(mangaId, selectedSource, longOnly) { mutableStateOf(emptyList<ReviewCluster>()) }
-    var preparing by remember(mangaId, selectedSource, longOnly) { mutableStateOf(true) }
+    var preparedRows by remember(mangaId, selectedSource, longOnly) { mutableStateOf<List<ReviewRows>?>(null) }
+    val preparing = preparedRows != reviewRows
     LaunchedEffect(mangaId, reviewRows, selectedSource, longOnly, active) {
-        if (!active) return@LaunchedEffect
-        preparing = true
+        if (!active || !preparing) return@LaunchedEffect
         val prepared = withContext(Dispatchers.Default) {
             prepareReviewClusters(reviewRows, selectedSource, longOnly)
         }
@@ -310,7 +310,7 @@ internal fun CommunityPanel(
             listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset == 0
         // Cancelled inputs cannot replace the current filter. Existing rows remain during an append.
         clusters = prepared
-        preparing = false
+        preparedRows = reviewRows
         if (prepared.isNotEmpty() && keepNewestVisible) listState.requestScrollToItem(0)
     }
     val nearEnd by remember(listState) {
@@ -323,18 +323,19 @@ internal fun CommunityPanel(
     val relevantSources = remember(sources, selectedSource) {
         sources.filter { it.hasWorkReviews && (selectedSource == null || it.id == selectedSource) }
     }
-    val nextSource = remember(relevantSources) {
+    val nextSources = remember(relevantSources) {
         relevantSources.filter { it.status == ReviewStatus.READY && it.nextPage != null &&
             !it.loadingMore && it.reviewsError == null }
-            .minWithOrNull(compareBy<ReviewSource> { it.reviews.size }
-                .thenBy { CommunityProviders.indexOf(it.id).let { n -> if (n < 0) 99 else n } })
+            .sortedBy { it.reviews.size }
     }
-    // A selected ready provider need not wait for unrelated score/comment providers.
     val relevantBusy = preparing || relevantSources.any { it.loadingMore } ||
         (loading && (selectedSource == null || relevantSources.isEmpty()))
-    LaunchedEffect(mangaId, sources, nearEnd, relevantBusy, selectedSource, longOnly, active, clusters.isEmpty()) {
-        if (active && !relevantBusy && nearEnd &&
-            (clusters.isNotEmpty() || (!longOnly && selectedSource == null))) nextSource?.let { onMore(it.id) }
+    // Request one next page per ready source. Ignore unrelated slow sources and pause
+    // while the filter obscures the feed or its new rows haven't been grouped yet.
+    val canPage = acceptsInput && !filterOpen && !filterPresent && !preparing && nearEnd &&
+        (clusters.isNotEmpty() || (!longOnly && selectedSource == null))
+    LaunchedEffect(mangaId, canPage, nextSources) {
+        if (canPage) nextSources.forEach { onMore(it.id) }
     }
     val unavailableSources = remember(relevantSources) { relevantSources.filter {
         it.status == ReviewStatus.UNAVAILABLE || it.reviewsError != null
@@ -365,6 +366,7 @@ internal fun CommunityPanel(
                     item("mixed-footer") {
                         Column(Modifier.fillMaxWidth()) {
                             when {
+                                relevantBusy && clusters.isEmpty() -> CommentListSkeleton()
                                 relevantBusy -> if (loadingVisible) SmallLoading() else Spacer(Modifier.height(44.dp))
                                 clusters.isEmpty() && unavailableSources.isNotEmpty() ->
                                     CommentUnavailableNotice(unavailableSources, allUnavailable, onRetry)
@@ -372,14 +374,31 @@ internal fun CommunityPanel(
                                     color = CommunityMuted, fontSize = 12.sp, modifier = Modifier.padding(vertical = 18.dp))
                                 unavailableSources.isNotEmpty() -> CommentUnavailableNotice(unavailableSources, allUnavailable, onRetry)
                             }
-                            if (clusters.isEmpty() && nextSource != null && !relevantBusy) {
-                                TextButton(onClick = { onMore(nextSource.id) }) { Text("继续查找评论", color = CommunityMuted) }
+                            if (clusters.isEmpty() && nextSources.isNotEmpty() && !relevantBusy && !canPage) {
+                                TextButton(onClick = { nextSources.forEach { onMore(it.id) } }) { Text("继续查找评论", color = CommunityMuted) }
                             }
                         }
                     }
                 }
                 if (desktop && active) DesktopVerticalScrollbar(listState, Modifier.align(Alignment.CenterEnd).fillMaxHeight()
                     .motionInputGate(acceptsInput))
+            }
+        }
+    }
+}
+
+/** A quiet first frame; subsequent pages keep their existing anchors and only a small footer. */
+@Composable
+internal fun CommentListSkeleton(tone: Color = CommunityMuted) {
+    Column(Modifier.fillMaxWidth().clearAndSetSemantics { contentDescription = "正在读取评论" }) {
+        repeat(3) { index ->
+            Row(Modifier.fillMaxWidth().padding(vertical = 12.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                MediaCoverLoading(Modifier.size(30.dp).clip(CircleShape))
+                Column(Modifier.weight(1f).padding(top = 3.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Spacer(Modifier.fillMaxWidth(.30f).height(10.dp).background(tone.copy(alpha = .13f), CircleShape))
+                    Spacer(Modifier.fillMaxWidth(if (index == 1) .64f else .90f).height(10.dp)
+                        .background(tone.copy(alpha = .08f), CircleShape))
+                }
             }
         }
     }
@@ -794,20 +813,11 @@ private fun CommentContent(
     }
 }
 
-/** Ovio's saved Avatar pattern: initials remain underneath a lazy image, including on failure. */
+/** A quiet circle stays visible while loading and behind transparent portraits. */
 @Composable
 internal fun CommentAvatar(review: MangaReview, foreground: Color, size: Dp = 28.dp) {
     val context = LocalContext.current
     var failed by remember(review.avatarUrl) { mutableStateOf(false) }
-    val initial = remember(review.author) {
-        review.author.trim().takeIf { it.isNotEmpty() }
-            ?.let { it.take(if (it.length > 1 && it[0].isHighSurrogate() && it[1].isLowSurrogate()) 2 else 1).uppercase() } ?: "·"
-    }
-    val motion = LocalMotionEnabled.current
-    val request = remember(review.avatarUrl, context, motion) {
-        ImageRequest.Builder(imagePlatformContext(context)).data(review.avatarUrl).size(88)
-            .crossfade(if (motion) MangaMotion.Quick else 0).build()
-    }
     val desktop = platformKind == PlatformKind.DESKTOP
     val colors = MaterialTheme.colorScheme
     val tone = if (desktop) lerp(foreground, when (review.author.hashCode().ushr(1) % 4) {
@@ -818,8 +828,12 @@ internal fun CommentAvatar(review: MangaReview, foreground: Color, size: Dp = 28
     }, .44f) else foreground
     Box(Modifier.size(size).clip(CircleShape).background(tone.copy(alpha = if (desktop) .12f else .075f))
         .clearAndSetSemantics {}, contentAlignment = Alignment.Center) {
-        Text(initial, color = tone.copy(alpha = if (desktop) .85f else .55f), fontSize = 13.sp, fontWeight = FontWeight.Medium)
         if (review.avatarUrl.isNotBlank() && !failed) {
+            val motion = LocalMotionEnabled.current
+            val request = remember(review.avatarUrl, context, motion) {
+                ImageRequest.Builder(imagePlatformContext(context)).data(review.avatarUrl).size(88)
+                    .crossfade(if (motion) MangaMotion.Quick else 0).build()
+            }
             AsyncImage(request, contentDescription = null, contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize(), onError = { failed = true })
         }

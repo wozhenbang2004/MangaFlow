@@ -642,7 +642,9 @@ fun LibraryScreen(
     val matchingHistory = if (findHistory) rememberHistoryMatches(records, terms) else records
     val historyRanges = if (showHistory) rememberReadingRanges(matchingHistory.orEmpty(), localKeys) else null
     val visibleHistory = historyRanges?.rows?.get(if (findHistory) filter else historyRange) ?: records
-    val historyFilters = showHistory && !finding && (historyRange != 0 || historyRanges?.useful == true)
+    val offerHistoryRange = showHistory && !finding && (historyRange != 0 || historyRanges?.useful == true)
+    val historyMenu = !desktop && offerHistoryRange
+    val historyFilters = desktop && offerHistoryRange
     val preparingMatches = matchingBooks == null || matchingHistory == null
     val partial = !showHistory && (siteShelf?.nextPage != null ||
         shelfScope == UnifiedShelfScope.COPY && !cloudComplete)
@@ -1667,7 +1669,16 @@ fun LibraryScreen(
                             tooltip = "返回书架") {
                             Icon(Icons.AutoMirrored.Outlined.ArrowBack, "返回书架", Modifier.size(19.dp))
                         }
-                        Text(historyTitle, style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        if (historyMenu && historyRanges != null) {
+                            ReadingRangeMenu(historyRanges, historyRange, collectionActive, Modifier.weight(1f),
+                                title = historyTitle) { index ->
+                                if (collectionActive && historyRange != index) {
+                                    onCancelOpen()
+                                    historyRange = index
+                                }
+                            }
+                        } else Text(historyTitle, style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
                     } else LiquidGlassSurface(backdrop, Modifier.width(shelfWidth), cornerRadius = 22.dp,
                         role = GlassSurfaceRole.NAVIGATION, trackPointer = true) {
                         scopeTabs(Modifier.fillMaxWidth(), 44.dp)

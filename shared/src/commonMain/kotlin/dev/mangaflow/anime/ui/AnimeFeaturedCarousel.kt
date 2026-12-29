@@ -89,10 +89,8 @@ import dev.mangaflow.anime.AnimeSourceScore
 import dev.mangaflow.anime.discoveryProvider
 import dev.mangaflow.platform.*
 import dev.mangaflow.ui.DiscoveryFrame
-import dev.mangaflow.ui.MediaCoverFallback
 import dev.mangaflow.ui.MediaCoverLoading
 import dev.mangaflow.ui.MediaCoverRetry
-import dev.mangaflow.ui.MediaCoverSection
 import dev.mangaflow.ui.mediaCoverUsable
 import dev.mangaflow.ui.DesktopContextMenuArea
 import dev.mangaflow.ui.rememberPagerItems
@@ -361,8 +359,8 @@ internal fun AnimeFeaturedCarousel(
             snapshotFlow { !state.isScrollInProgress }.first { it }
             delay(DESKTOP_ANIME_FEATURED_INTERVAL_MILLIS)
             val next = (settledPage + 1) % pageKeys.size
-            // A failed jacket is usable as a title page. Do not starve that work
-            // just because the next recommendation already has a cached image.
+            // The title and actions remain available beside a failed jacket.
+            // Keep that recommendation in rotation even when another cover is cached.
             val nextCover = artworkKeys[next]
             if (nextCover !in readyCovers && nextCover !in failedCovers) withTimeoutOrNull(1_500L) {
                 snapshotFlow { nextCover in readyCovers || nextCover in failedCovers }.first { it }
@@ -705,7 +703,7 @@ private fun AnimeFeaturedCard(entry: AnimeFeaturedEntry, frame: DiscoveryFrame, 
                     .mangaCoverCard(if (frame.compact) 9.dp else 13.dp, if (solidCaption) 0.dp else 10.dp),
                     contentAlignment = Alignment.Center) {
                     if (artwork == null) {
-                        MediaCoverFallback(entry.title, MediaCoverSection.ANIME, credit = provider)
+                        MediaCoverLoading()
                         if (artworkActive && cover == null && entry.posters.isNotEmpty())
                             MediaCoverRetry(Modifier.align(Alignment.BottomEnd), entry.title,
                                 enabled = enabled, onRetry = session::retry)

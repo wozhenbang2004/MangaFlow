@@ -3,6 +3,8 @@ package dev.mangaflow.ui
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.ui.unit.dp
 import dev.mangaflow.storage.ReadingProgress
 import dev.mangaflow.ui.platform.localToday
 import dev.mangaflow.ui.platform.minusDays
@@ -60,4 +62,16 @@ internal fun ReadingRangeTabs(
 ) {
     CollectionTabs(ReadingRange.entries.map { it.label }, selected, onSelect, modifier,
         enabled = enabled, counts = ranges.counts)
+}
+
+/** The selected range stays in the existing header. Counts belong to the open menu. */
+@Composable
+internal fun ReadingRangeMenu(
+    ranges: ReadingHistoryRanges, selected: Int, enabled: Boolean, modifier: Modifier,
+    title: String? = null, onSelect: (Int) -> Unit,
+) {
+    val labels = ReadingRange.entries.map { if (it == ReadingRange.ALL && title != null) title else it.label }
+    val captions = ReadingRange.entries.mapIndexed { i, range -> "${range.label} · ${ranges.counts[i]} 部" }
+    ChoiceMenu(labels, selected, onSelect, enabled, modifier, captions = captions, height = 44.dp,
+        accent = if (selected == 0) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.primary)
 }

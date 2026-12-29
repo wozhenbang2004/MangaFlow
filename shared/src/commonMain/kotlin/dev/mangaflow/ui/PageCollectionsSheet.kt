@@ -71,6 +71,7 @@ import dev.mangaflow.platform.*
 import dev.mangaflow.platform.storage.applicationContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
@@ -631,16 +632,14 @@ private fun CollectionPreview(collection: PageCollection, repository: MangaRepos
             var failed by remember(request, attempt) { mutableStateOf(false) }
             val waiting = resolving || locating || readingDisk
             Box(Modifier.weight(1f).fillMaxSize(), contentAlignment = Alignment.Center) {
-                if (waiting) {
-                    if (rememberDelayedBusy(true)) MotionBusyIndicator(Modifier.size(16.dp), strokeWidth = 1.5.dp)
-                } else if (request == null || failed) {
+                if (waiting) MediaCoverLoading()
+                else if (request == null || failed) {
+                    MediaCoverLoading(Modifier.semantics { contentDescription = "第 $pageNumber 页暂无预览" })
                     val label = "重试第 $pageNumber 页预览"
                     val retryable = script || localImport || request != null || useDownload
                     if (retryable) MotionIconButton(onClick = { attempt++ }, modifier = Modifier.size(48.dp), tooltip = label) {
                         Icon(Icons.Outlined.Refresh, label, Modifier.size(20.dp))
-                    } else Text("第 $pageNumber 页暂无预览", fontSize = 11.sp, lineHeight = 15.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 4.dp),
-                        maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    }
                 } else key(request, attempt) {
                     AsyncImage(model = request, contentDescription = "第 $pageNumber 页",
                         contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize(), onError = { failed = true })

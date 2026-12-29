@@ -3,12 +3,22 @@ package dev.mangaflow.net
 import io.ktor.client.HttpClient
 import io.ktor.client.HttpClientConfig
 import io.ktor.client.engine.okhttp.OkHttp
+import okhttp3.Dispatcher
+import okhttp3.OkHttpClient
 import okhttp3.Protocol
+
+// Give each owner its own executor lifetime. The image and source policies decide which work is ready.
+internal fun OkHttpClient.Builder.interactiveDispatcher(): OkHttpClient.Builder =
+    dispatcher(Dispatcher().apply {
+        maxRequests = 128
+        maxRequestsPerHost = 64
+    })
 
 internal actual fun platformHttpClient(http1Only: Boolean, route: DownloadRouteSnapshot?, observeRelayTraffic: Boolean,
     publicMediaOnly: Boolean, configure: HttpClientConfig<*>.() -> Unit): HttpClient = HttpClient(OkHttp) {
     engine {
         config {
+            interactiveDispatcher()
             followRedirects(false)
             followSslRedirects(false)
             retryOnConnectionFailure(false)

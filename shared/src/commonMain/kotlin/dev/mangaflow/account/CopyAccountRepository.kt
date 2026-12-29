@@ -91,10 +91,15 @@ class CopyAccountRepository(context: Context) {
     private var logoutRequested = false
     private val appProtocol by lazy { CopyAppAccountProtocol(CopyAnonymousIdentityStore.load(appContext)) }
     private val requests = Mutex()
+    // Explicit novel posts have their own ordering. They use the committed lease and shared
+    // owner cooldown, but need not wait for unrelated shelf/history reads and progress sync.
+    private val novelCommentPosts = Mutex()
     private val sessionLock = SynchronizedObject()
     private val mutableProfile = MutableStateFlow<AccountProfile?>(null)
     val profile: StateFlow<AccountProfile?> = mutableProfile.asStateFlow()
     private val observedAccess = MutableStateFlow(CopySessionAccess.NONE)
+    private var accessRequest = 0L
+    private var lastObservation = 0L
     val access: StateFlow<CopySessionAccess> = observedAccess.asStateFlow()
     @kotlin.concurrent.Volatile private var version = 0L
     val sessionVersion: Long get() = version
@@ -732,7 +737,7 @@ class CopyAccountRepository(context: Context) {
         val lease = requireSession()
         val body = FormBody.Builder().add("book_id", id).add("comment", text).add("reply_id", replyTo.orEmpty()).build()
         withContext(Dispatchers.IO) {
-            requests.withLock {
+            novelCommentPosts.withLock {
                 accountRequest(lease, apiUrl("member/bookcomment", "platform" to "3"), "发表小说评论",
                     body = body, beforeSend = beforeSend)
             }
@@ -883,6 +888,7 @@ class CopyAccountRepository(context: Context) {
         // Verify the isolated official form over the same system network used by its browser.
         val verificationRoute = if (lease.channel == AccountChannel.WEBSITE && websiteProfile)
             DownloadRouteSnapshot(DownloadRouteMode.SYSTEM) else null
+        val order = synchronized(sessionLock) { ++accessRequest }
         try {
             val response = accountHttp.request(request, operation, readAccountErrors = true, pinnedRoute = verificationRoute)
             ensureLease(lease)
@@ -894,22 +900,24 @@ class CopyAccountRepository(context: Context) {
             // Only an owner endpoint supplies evidence. Public catalogue/query replies
             // can succeed anonymously and must never dismiss an authorization warning.
             if (url.encodedPath.contains("/member/") && response.statusCode in 200..299)
-                observeAccess(lease, CopySessionAccess.ACCEPTED)
+                observeAccess(lease, order, CopySessionAccess.ACCEPTED)
             return result
         } catch (error: Exception) {
             ensureLease(lease)
             when ((error as? SourceException)?.httpStatus) {
-                401 -> observeAccess(lease, CopySessionAccess.REJECTED)
-                403 -> observeAccess(lease, CopySessionAccess.LIMITED)
+                401 -> observeAccess(lease, order, CopySessionAccess.REJECTED)
+                403 -> observeAccess(lease, order, CopySessionAccess.LIMITED)
             }
             throw error
         }
     }
 
-    private fun observeAccess(lease: SessionLease, result: CopySessionAccess) = synchronized(sessionLock) {
-        if (lease.committed && version == lease.version && sessionCredential === lease.credential &&
-            !(result == CopySessionAccess.LIMITED && observedAccess.value == CopySessionAccess.REJECTED)) {
-            observedAccess.value = result
+    private fun observeAccess(lease: SessionLease, order: Long, result: CopySessionAccess) = synchronized(sessionLock) {
+        // A slow background read must not erase the result of a newer interactive request.
+        if (lease.committed && version == lease.version && sessionCredential === lease.credential && order > lastObservation) {
+            lastObservation = order
+            if (result != CopySessionAccess.LIMITED || observedAccess.value != CopySessionAccess.REJECTED)
+                observedAccess.value = result
         }
     }
 

@@ -2,7 +2,6 @@ package dev.mangaflow.galgame
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -180,14 +179,9 @@ internal fun galKungalReviewPage(id: String): String = galKungalCommunitySite.ne
 @Composable
 internal fun GalKungalAuthorLine(author: GalKungalAuthor, metadata: String) {
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-        if (author.avatar != null) {
-            GalDetailImage(model = author.avatar, description = null, contentScale = ContentScale.Crop,
-                modifier = Modifier.size(28.dp).clip(CircleShape))
-        } else Box(Modifier.size(28.dp).background(MaterialTheme.colorScheme.secondaryContainer, CircleShape),
-            contentAlignment = Alignment.Center) {
-            Text(author.name.take(1), color = MaterialTheme.colorScheme.onSecondaryContainer,
-                style = MaterialTheme.typography.labelMedium)
-        }
+        val portrait = Modifier.size(28.dp).clip(CircleShape).background(MaterialTheme.colorScheme.secondaryContainer)
+        if (author.avatar == null) Spacer(portrait)
+        else GalDetailImage(model = author.avatar, description = null, contentScale = ContentScale.Crop, modifier = portrait)
         Column {
             Text(author.name, style = MaterialTheme.typography.titleSmall)
             if (metadata.isNotBlank()) Text(metadata, style = MaterialTheme.typography.bodySmall)

@@ -245,7 +245,7 @@ internal fun rememberGalCatalogue(
             // Missing results are already pending. Debounce actual searches, but mark an
             // offline term immediately so a network change cannot submit it during the delay.
             if (completed != null && provider !in last.pending) publishBatch(last.copy(pending = last.pending + provider))
-            if (!paused && queryText.isNotEmpty() && completed == null) delay(280)
+            if (!paused && queryText.isNotEmpty() && completed == null) delay(120)
             if (catalogueScope.owner !== touchGalSessionChanges.value || catalogueScope.online.composing ||
                 queryText != catalogueScope.online.term.trim() || provider.routeRevision() != version) return@LaunchedEffect
             if (paused || !provider.localCatalogue(queryText) && galOffline(context)) {

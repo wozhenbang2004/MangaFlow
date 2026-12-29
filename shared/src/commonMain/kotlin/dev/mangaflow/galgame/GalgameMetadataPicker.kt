@@ -416,7 +416,7 @@ internal fun GalRecordPreview(model: String?, label: String, modifier: Modifier,
             model.isNullOrBlank() -> Icon(Icons.Outlined.SportsEsports, "${label}未设置",
                 Modifier.size(21.dp), tint = colors.onSurfaceVariant)
             image.source == null -> MediaCoverRetry(title = label, onRetry = image::retry)
-            else -> GalCoverPicture(image, label, Modifier.semantics { contentDescription = label },
+            else -> GalCoverPicture(image, Modifier.semantics { contentDescription = label },
                 contentScale = ContentScale.Fit, active = active)
         }
     }

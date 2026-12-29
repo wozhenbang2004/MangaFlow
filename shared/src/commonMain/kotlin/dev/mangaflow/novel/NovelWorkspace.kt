@@ -516,7 +516,7 @@ internal fun NovelWorkspace(
     }
     LaunchedEffect(typedQuery) {
         if (typedQuery == committedQuery) return@LaunchedEffect
-        if (typedQuery.isNotBlank()) delay(300)
+        if (typedQuery.isNotBlank()) delay(120)
         if (query.trim() == typedQuery) committedQuery = typedQuery
     }
     val workspaceOwner = rememberSaveable(services) { randomUuid() }

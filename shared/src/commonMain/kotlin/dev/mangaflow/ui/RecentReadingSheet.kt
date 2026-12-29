@@ -205,8 +205,15 @@ internal fun RecentReadingSheet(
                 .dismissSearchKeyboardOnScroll(searching && chapter == null && resumeAfterClose == null)) {
                 if (chapter == null) RecentReadingHeader(matches.size, records.isNotEmpty(), desktop, searching, query,
                     focusHeader, onFocusHandled = { focusHeader = false },
-                    onQuery = { query = it }, onSearch = ::openSearch, onBack = ::closeSearch, onClose = dismiss)
-                if (chapter == null && hasRanges) {
+                    onQuery = { query = it }, onSearch = ::openSearch, onBack = ::closeSearch, onClose = dismiss,
+                    rangeMenu = if (hasRanges && platformKind == PlatformKind.ANDROID) ({
+                        ReadingRangeMenu(slices, appliedRange, resumeAfterClose == null,
+                            Modifier.widthIn(max = 108.dp)) { index ->
+                            showChapters = false
+                            range = index
+                        }
+                    }) else null)
+                if (chapter == null && hasRanges && platformKind != PlatformKind.ANDROID) {
                     ReadingRangeTabs(slices, appliedRange, resumeAfterClose == null,
                         Modifier.fillMaxWidth().padding(horizontal = 12.dp)) { index ->
                         if (index != appliedRange) {
@@ -254,6 +261,7 @@ private fun RecentReadingHeader(
     count: Int, canSearch: Boolean, desktop: Boolean, searching: Boolean, query: String,
     requestFocus: Boolean, onFocusHandled: () -> Unit,
     onQuery: (String) -> Unit, onSearch: () -> Unit, onBack: () -> Unit, onClose: () -> Unit,
+    rangeMenu: (@Composable () -> Unit)?,
 ) {
     val colors = MaterialTheme.colorScheme
     val requester = remember { FocusRequester() }
@@ -264,11 +272,14 @@ private fun RecentReadingHeader(
             MotionIconButton(onClick = onBack, modifier = Modifier.size(48.dp), tooltip = "返回全部记录") {
                 Icon(Icons.AutoMirrored.Outlined.ArrowBack, "返回全部记录", Modifier.size(20.dp))
             }
-            ReadingQueryField(query, onQuery, "书名、作者或上次读的章节", requester, Modifier.weight(1f))
+            ReadingQueryField(query, onQuery, if (rangeMenu != null) "查找记录" else "书名、作者或上次读的章节",
+                requester, Modifier.weight(1f))
+            rangeMenu?.invoke()
         } else {
             Text("最近阅读", Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleLarge,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
-            if (count > 0) MotionSwap(count, scaleContent = false) { total ->
+            if (rangeMenu != null) rangeMenu()
+            else if (count > 0) MotionSwap(count, scaleContent = false) { total ->
                 Text(mangaNumberText("$total 部"), style = MaterialTheme.typography.labelMedium,
                     color = colors.onSurfaceVariant)
             }

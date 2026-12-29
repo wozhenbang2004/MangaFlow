@@ -384,7 +384,8 @@ internal fun ExpandingSearchBar(
             android -> 632.dp
             else -> 448.dp
         }
-        val panelWidth = (maxWidth - 64.dp).coerceIn(minPanelWidth, minOf(availableWidth, panelLimit))
+        val panelWidth = if (android) minOf(availableWidth, panelLimit)
+            else (maxWidth - 64.dp).coerceIn(minPanelWidth, minOf(availableWidth, panelLimit))
         // Keep the caret and scope in place while typing. The field reclaims the
         // clear slot in small windows and uses the IME's delete action there.
         val scale = density.fontScale.coerceAtLeast(1f)
@@ -394,7 +395,7 @@ internal fun ExpandingSearchBar(
         val remaining = (maxHeight - inputHeight - lowerGap).coerceAtLeast(0.dp)
         val resultsRoom = when {
             desktopWorkspace -> minOf(remaining, maxHeight * .67f)
-            android -> minOf(remaining, (maxHeight * .68f).coerceIn(360.dp, 620.dp))
+            android -> remaining
             else -> minOf(remaining, 360.dp)
         }
         // An empty title/author query is exactly the toolbar height, without an empty result gutter.

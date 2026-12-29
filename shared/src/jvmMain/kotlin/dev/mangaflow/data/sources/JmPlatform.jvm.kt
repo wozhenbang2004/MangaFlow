@@ -958,7 +958,7 @@ internal class JvmJmBodySource(private val context: PlatformContext) : BodySourc
                         pending, owner, chapter, info.id, page.index, used = false)
                     val (image, primaryImageUrl) = token.during(PrefetchStage.RESOLVING) {
                         policy.withResolveAdmission({ token.isForeground },
-                            { token.admission(PrefetchStage.RESOLVING, it) }) {
+                            { token.admission(PrefetchStage.RESOLVING, it) }, adjacent = token.adjacent) {
                             token.queued(PrefetchStage.RESOLVING)
                             clientCall(route) { client ->
                                 current(); token.admission(PrefetchStage.RESOLVING, null)
@@ -1082,7 +1082,7 @@ internal class JvmJmBodySource(private val context: PlatformContext) : BodySourc
                                 }
                                 policy.withPrefetchAdmission(info.id,
                                     minOf(policy.estimatedPageBytes(page.url), remaining.coerceAtLeast(0L)),
-                                    { token.isForeground }, waiting) { fetch(url) }
+                                    { token.isForeground }, waiting, adjacent = token.adjacent) { fetch(url) }
                             }
                             catch (_: PrefetchPromoted) { policy.withImageAdmission(true, info.id, waiting) { fetch(url) } }
                         }

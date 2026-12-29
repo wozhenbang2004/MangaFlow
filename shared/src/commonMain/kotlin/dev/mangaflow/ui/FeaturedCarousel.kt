@@ -761,12 +761,8 @@ internal data class FeaturedArtwork(
 
 @Composable
 internal fun FeaturedCoverFallback(manga: Manga, artwork: FeaturedArtwork, allowRetry: Boolean) {
-    if (!artwork.failed) {
-        MediaCoverLoading()
-        return
-    }
-    MediaCoverFallback(manga.title, MediaCoverSection.MANGA, credit = manga.authors.firstOrNull(String::isNotBlank).orEmpty())
-    if (artwork.retry != null && allowRetry) BoxWithConstraints(Modifier.fillMaxSize()) {
+    MediaCoverLoading()
+    if (artwork.failed && artwork.retry != null && allowRetry) BoxWithConstraints(Modifier.fillMaxSize()) {
         if (maxWidth >= 86.dp && maxHeight >= 126.dp) {
             MediaCoverRetry(Modifier.align(Alignment.BottomEnd), manga.title, onRetry = artwork.retry)
         }

@@ -507,7 +507,7 @@ internal fun GuidedPanelReader(
                 )
             } }
         }
-        if (replacement != null && repair != null) TextButton(
+        if (imageReady && replacement != null && repair != null) TextButton(
             onClick = { repair.controller.select(primaryPage.index, replacement.variant) },
             modifier = Modifier.align(Alignment.TopEnd).padding(6.dp),
         ) {
@@ -541,8 +541,10 @@ internal fun GuidedPanelReader(
                     onControls = onShowControls,
                     onStop = { attempt.stopped = true; error = "已停止等待"; loading = false },
                 )
-                if (slowLoading || error != null) TextButton(onClick = onDisable) {
+                if (error != null) TextButton(onClick = onDisable) {
                     Text("普通阅读", color = recoveryForeground)
+                } else if (slowLoading) MotionIconButton(onDisable, Modifier.size(48.dp)) {
+                    Icon(Icons.Outlined.CropFree, "普通阅读", Modifier.size(20.dp), tint = recoveryForeground)
                 }
             }
         }

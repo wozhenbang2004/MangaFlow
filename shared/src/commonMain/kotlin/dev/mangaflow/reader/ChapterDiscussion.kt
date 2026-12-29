@@ -46,6 +46,7 @@ import dev.mangaflow.data.CopyCommunityRepository
 import dev.mangaflow.data.Manga
 import dev.mangaflow.data.ReviewStatus
 import dev.mangaflow.data.ReviewRepository
+import dev.mangaflow.ui.CommentListSkeleton
 import dev.mangaflow.ui.CommunityDiscussionComment
 import dev.mangaflow.ui.commentEntrance
 import dev.mangaflow.ui.commentEntry
@@ -103,8 +104,8 @@ internal fun ChapterDiscussion(
                 (info.visibleItemsInfo.lastOrNull()?.index ?: -1) >= info.totalItemsCount - 4
         }
     }
-    LaunchedEffect(state, nearEnd, state.sources, busy) {
-        if (nearEnd && !busy) state.loadNext()
+    LaunchedEffect(state, nearEnd, state.sources) {
+        if (nearEnd) state.loadNext()
     }
 
     MotionBottomSheet(onDismissRequest = onClose, desktopWidth = 660.dp,
@@ -134,10 +135,11 @@ internal fun ChapterDiscussion(
                         Spacer(Modifier.height(4.dp))
                     }
                     items(notices, key = { "notice:${it.key}" }) { source ->
-                        DiscussionNotice(source, foreground, busy) { state.retry(source.key) }
+                        DiscussionNotice(source, foreground) { state.retry(source.key) }
                     }
                     item("discussion-footer") {
                         when {
+                            busy && mixed.isEmpty() && notices.isEmpty() -> CommentListSkeleton(muted)
                             delayedBusy -> DiscussionLoading(muted)
                             busy -> Spacer(Modifier.height(40.dp))
                             state.hasMore -> TextButton(onClick = state::loadNext, modifier = Modifier.fillMaxWidth()) {
@@ -190,7 +192,6 @@ private fun DiscussionHeading(
 private fun DiscussionNotice(
     state: ReaderDiscussionSource,
     foreground: Color,
-    busy: Boolean,
     onRetry: () -> Unit,
 ) {
     val source = state.source
@@ -201,7 +202,7 @@ private fun DiscussionNotice(
         Text(message,
             color = foreground.copy(alpha = .58f), fontSize = 11.sp, lineHeight = 17.sp,
             maxLines = 3, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-        MotionIconButton(onClick = onRetry, enabled = !busy) {
+        MotionIconButton(onClick = onRetry, enabled = !state.busy) {
             Icon(Icons.Outlined.Refresh, "重新读取${source.name}评论", tint = foreground.copy(alpha = .58f),
                 modifier = Modifier.size(17.dp))
         }

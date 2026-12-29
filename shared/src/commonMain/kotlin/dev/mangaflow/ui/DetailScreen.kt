@@ -1464,10 +1464,8 @@ private fun HeroBookInformation(
                         role = GlassSurfaceRole.ARTWORK, elevation = 0.dp, softCard = false) {
                         Box(Modifier.fillMaxSize().padding(1.dp).clip(RoundedCornerShape(11.dp)),
                             contentAlignment = Alignment.Center) {
-                            if (manga.coverUrl.isBlank() || coverFailed)
-                                MediaCoverFallback(manga.title, MediaCoverSection.MANGA,
-                                    credit = manga.authors.firstOrNull().orEmpty(), miniature = phone || shortArtwork)
-                            else Image(cover, contentDescription = null, contentScale = ContentScale.Fit,
+                            if (actualAspect == null || manga.coverUrl.isBlank() || coverFailed) MediaCoverLoading()
+                            if (manga.coverUrl.isNotBlank() && !coverFailed) Image(cover, contentDescription = null, contentScale = ContentScale.Fit,
                                 modifier = Modifier.fillMaxSize())
                         }
                     }
@@ -1593,9 +1591,8 @@ private fun DesktopBookSummary(
                 .motionPress(coverInteraction, enabled = interactive, pressedScale = .985f)
                 .mangaCoverCard(8.dp, shadowRadius = 7.dp)
                 .background(colors.surfaceVariant), contentAlignment = Alignment.Center) {
-                if (manga.coverUrl.isBlank() || coverFailed)
-                    MediaCoverFallback(manga.title, MediaCoverSection.MANGA, credit = manga.authors.firstOrNull().orEmpty())
-                else Image(cover, null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
+                if (cover.intrinsicSize == Size.Unspecified || manga.coverUrl.isBlank() || coverFailed) MediaCoverLoading()
+                if (manga.coverUrl.isNotBlank() && !coverFailed) Image(cover, null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
             }
         }
     }
@@ -1840,23 +1837,28 @@ private fun DetailSourceMetadata(manga: Manga, onOriginal: (MangaTag) -> Unit) {
 
 private val CopyOriginalPath = Regex("[A-Za-z0-9_-]{1,160}")
 
+// Original four inks, shared with the tag picker. Keep contrast independent of the theme accent.
+@Composable
+internal fun topicTagInk(index: Int, onArtwork: Boolean = false): Color {
+    val colors = MaterialTheme.colorScheme
+    if (LocalPlatformAccessibilityPreferences.current.increaseContrast)
+        return if (onArtwork) Color.White else colors.onSurface
+    val onDark = onArtwork || colors.onSurface.luminance() > .5f
+    return when (index and 3) {
+        0 -> if (onDark) Color(0xFFD9B49E) else Color(0xFF805C43)
+        1 -> if (onDark) Color(0xFFAFC4E2) else Color(0xFF486481)
+        2 -> if (onDark) Color(0xFFC7B0DC) else Color(0xFF75588A)
+        else -> if (onDark) Color(0xFFD5AFBB) else Color(0xFF865B6B)
+    }
+}
+
 @Composable
 internal fun DetailTag(label: String, index: Int, onArtwork: Boolean = false,
     enabled: Boolean = true, largeTouchTarget: Boolean = false,
     onClickLabel: String = "搜索${label}漫画", onClick: (() -> Unit)? = null) {
-    val colors = MaterialTheme.colorScheme
-    val highContrast = LocalPlatformAccessibilityPreferences.current.increaseContrast
-    val accent = when {
-        onArtwork -> Color.White
-        highContrast -> colors.onSurface
-        onClick != null -> colors.primary
-        else -> colors.onSurfaceVariant
-    }
-    val fill = when {
-        onArtwork -> Color.Black.copy(alpha = .38f)
-        onClick != null -> colors.primary.copy(alpha = if (highContrast) .15f else .09f)
-        else -> colors.onSurface.copy(alpha = .055f)
-    }
+    val accent = topicTagInk(index, onArtwork)
+    val fill = if (onArtwork) Color.Black.copy(alpha = .72f)
+        else accent.copy(alpha = if (onClick == null) .055f else .09f)
     val interaction = remember(label, index) { MutableInteractionSource() }
     val touchHeight = if (largeTouchTarget) 48.dp else 32.dp
     Box(

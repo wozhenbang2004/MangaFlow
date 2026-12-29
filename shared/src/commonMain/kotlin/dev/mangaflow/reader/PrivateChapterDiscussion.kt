@@ -26,14 +26,17 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.chrisbanes.haze.HazeState
 import dev.mangaflow.APP_DISPLAY_NAME
 import dev.mangaflow.data.MangaReview
-import dev.mangaflow.data.ReviewKind
 import dev.mangaflow.data.ReviewPage
+import dev.mangaflow.data.ReviewKind
 import dev.mangaflow.data.ReviewSource
 import dev.mangaflow.data.ReviewStatus
 import dev.mangaflow.platform.LocalMangaContext
@@ -50,6 +53,7 @@ import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.DesktopVerticalScrollbar
 import dev.mangaflow.ui.LocalMangaWindow
+import dev.mangaflow.ui.CommentListSkeleton
 import dev.mangaflow.ui.CommunityDiscussionComment
 import dev.mangaflow.ui.commentEntrance
 import dev.mangaflow.ui.commentEntry
@@ -63,14 +67,20 @@ import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTextButton
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 
 internal class PrivateChapterDiscussionState(
     private val key: PrivateChapterKey,
     private val store: PrivateChapterDiscussionStore,
     val config: WebDavBackupConfig,
-    private val scope: CoroutineScope,
+    parentScope: CoroutineScope,
 ) {
+    private val lifetime = SupervisorJob(parentScope.coroutineContext[Job])
+    private val scope = CoroutineScope(parentScope.coroutineContext + lifetime)
+    fun dispose() { lifetime.cancel() }
+
     val canConnect = store.canConnect(config)
     val subject = ReviewSource("mangaflow-webdav", "$APP_DISPLAY_NAME 私有讨论", ReviewStatus.READY, "",
         subjectId = key.digest, supportsReplies = true)
@@ -80,6 +90,10 @@ internal class PrivateChapterDiscussionState(
         private set
     var busy by mutableStateOf(false)
         private set
+    var sending by mutableStateOf(false)
+        private set
+    var sentTo by mutableStateOf<String?>(null)
+        private set
     var error by mutableStateOf<String?>(null)
         private set
     var draft by mutableStateOf("")
@@ -87,10 +101,13 @@ internal class PrivateChapterDiscussionState(
     var composing by mutableStateOf(false)
     private var pending: PrivateChapterComment? = null
 
+    fun consumeSentTarget() { sentTo = null }
+
     fun selectSpace(room: String, nickname: String, onSelected: () -> Unit) = operate {
         val selected = store.selectSpace(config, room, nickname)
         space = selected
         thread = null
+        sentTo = null
         draft = ""
         parent = null
         pending = null
@@ -103,6 +120,7 @@ internal class PrivateChapterDiscussionState(
         store.leaveSpace()
         space = null
         thread = null
+        sentTo = null
         draft = ""
         parent = null
         pending = null
@@ -116,26 +134,33 @@ internal class PrivateChapterDiscussionState(
 
     fun send() {
         val selected = space ?: return
+        val displayed = thread?.takeIf { it.canPost } ?: return
         val text = draft.trim()
-        if (thread?.canPost != true || text.isBlank()) return
+        if (busy || text.isBlank()) return
+        val parentId = parent?.id
+        val retry = pending?.takeIf { it.nickname == selected.nickname && it.text == text && it.parentId == parentId }
+        val message = retry ?: PrivateChapterComment(randomUuid(), selected.nickname, text, wallTimeMillis(), parentId)
+        pending = message
+        sending = true
         operate {
-            val parentId = parent?.id
-            val message = pending?.takeIf { it.nickname == selected.nickname && it.text == text && it.parentId == parentId }
-                ?: PrivateChapterComment(randomUuid(), selected.nickname, text, wallTimeMillis(), parentId)
-            pending = message
-            thread = store.append(key, config, selected, message)
-            finishPost()
+            try {
+                thread = store.append(key, config, selected, message, displayed, retry = retry != null)
+                finishPost(message)
+            } finally { sending = false }
         }
     }
 
     private suspend fun load(selected: PrivateDiscussionSpace) {
         val current = store.read(key, config, selected)
         thread = current
-        if (pending?.let { it in current.rows } == true) finishPost()
+        pending?.takeIf { it in current.rows }?.let(::finishPost)
     }
 
-    private fun finishPost() {
+    private fun finishPost(message: PrivateChapterComment) {
         pending = null
+        // A refresh may confirm an earlier send after the user has edited the draft.
+        if (draft.trim() != message.text || parent?.id != message.parentId) return
+        sentTo = message.parentId ?: message.id
         draft = ""
         parent = null
         composing = false
@@ -160,7 +185,12 @@ internal fun rememberPrivateChapterDiscussionState(key: PrivateChapterKey): Priv
     val store = remember(context) { PrivateChapterDiscussionStore(context) }
     val config by store.configuration.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
-    return remember(key, store, store.connectionKey(config)) { PrivateChapterDiscussionState(key, store, config, scope) }
+    val revision by store.connectionRevision.collectAsStateWithLifecycle()
+    val state = remember(key, store, store.connectionKey(config), revision) {
+        PrivateChapterDiscussionState(key, store, config, scope)
+    }
+    DisposableEffect(state) { onDispose { state.dispose() } }
+    return state
 }
 
 @Composable
@@ -183,7 +213,7 @@ internal fun PrivateChapterDiscussion(chapterTitle: String, sourceName: String, 
     var editing by remember(state) { mutableStateOf(false) }
     var room by remember(state, activeSpace) { mutableStateOf(activeSpace?.room.orEmpty()) }
     var nickname by remember(state, activeSpace) { mutableStateOf(activeSpace?.nickname.orEmpty()) }
-    val position = rememberLazyListState()
+    val position = key(state, activeSpace) { rememberLazyListState() }
     LaunchedEffect(state) {
         if (state.thread == null) state.refresh()
     }
@@ -255,21 +285,21 @@ internal fun PrivateChapterDiscussion(chapterTitle: String, sourceName: String, 
                 Box(Modifier.weight(1f).fillMaxWidth()) {
                     LazyColumn(Modifier.fillMaxSize(), state = position,
                         contentPadding = PaddingValues(top = 4.dp, end = if (desktop) 12.dp else 0.dp, bottom = 12.dp)) {
-                        if (thread == null && state.busy) item("loading") { QuietLoading("正在读取本话讨论…") }
+                        if (thread == null && state.error == null) item("loading") { CommentListSkeleton(muted) }
                         if (thread != null && rows.isEmpty()) item("empty") {
                             Text("暂未读到本话消息。", Modifier.padding(vertical = 14.dp),
                                 style = MaterialTheme.typography.bodySmall, color = muted)
                         }
                         itemsIndexed(roots, key = { _, row -> row.id }) { index, row ->
                             val children = replies[row.id].orEmpty()
-                            key(children) {
-                                CommunityDiscussionComment(state.subject, row.toReview(children.size),
-                                    loadReplies = { source, review, page ->
-                                        ReviewPage(if (source.subjectId == state.subject.subjectId && page == 0 && review.id == row.id)
-                                            children.map { it.toReview() } else emptyList())
-                                    }, foreground = foreground, muted = muted, comfortable = desktop,
-                                    modifier = Modifier.commentEntry(index, arrival))
-                            }
+                            val repliesHere = remember(children) { children.map { it.toReview() } }
+                            CommunityDiscussionComment(state.subject, row.toReview(children.size),
+                                loadReplies = { source, review, page ->
+                                    ReviewPage(if (source.subjectId == state.subject.subjectId && page == 0 && review.id == row.id)
+                                        repliesHere else emptyList())
+                                },
+                                inlineReplySnapshot = repliesHere, foreground = foreground, muted = muted,
+                                comfortable = desktop, modifier = Modifier.commentEntry(index, arrival))
                             if (thread?.canPost == true) MotionTextButton(onClick = {
                                 state.parent = row
                                 state.composing = true
@@ -278,6 +308,12 @@ internal fun PrivateChapterDiscussion(chapterTitle: String, sourceName: String, 
                         if (compactHeight) item("editor") { DiscussionEditor(state, muted, foreground) }
                     }
                     if (desktop) DesktopVerticalScrollbar(position, Modifier.align(Alignment.CenterEnd).fillMaxHeight())
+                }
+                LaunchedEffect(state, state.sentTo) {
+                    val target = state.sentTo ?: return@LaunchedEffect
+                    val index = roots.indexOfFirst { it.id == target }
+                    if (index >= 0) position.requestScrollToItem(index)
+                    state.consumeSentTarget()
                 }
                 LaunchedEffect(compactHeight, state.composing) {
                     if (compactHeight && state.composing) {
@@ -299,7 +335,8 @@ private fun DiscussionEditor(state: PrivateChapterDiscussionState, muted: Color,
     val canSend = thread?.canPost == true && !state.busy && state.draft.isNotBlank()
     Column(Modifier.fillMaxWidth().padding(vertical = 5.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
         state.error?.let { issue ->
-            Text(issue, style = MaterialTheme.typography.bodySmall, color = muted)
+            Text(issue, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                style = MaterialTheme.typography.bodySmall, color = muted)
         }
         if (thread?.canPost == false) Text("本话暂为只读。服务器需提供可核对的记录版本，且讨论需有剩余容量。",
             style = MaterialTheme.typography.bodySmall, color = muted)
@@ -328,17 +365,19 @@ private fun DiscussionEditor(state: PrivateChapterDiscussionState, muted: Color,
                     !state.busy, secret = false, singleLine = false) { state.draft = it.take(PrivateChapterDiscussionStore.MAX_TEXT) }
             }
             LaunchedEffect(target?.id) { if (desktop && !state.busy) requester.requestFocus() }
-            if (desktop) FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("${state.draft.length} / ${PrivateChapterDiscussionStore.MAX_TEXT} 字",
-                    style = MaterialTheme.typography.labelSmall, color = muted)
-                Text("Ctrl+Enter 发送", style = MaterialTheme.typography.labelSmall, color = muted)
-            }
-            FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End)) {
+            FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
+                val remaining = PrivateChapterDiscussionStore.MAX_TEXT - state.draft.length
+                if (remaining <= 100 || desktop) Text(
+                    if (remaining <= 100) "还可输入 ${remaining} 字" else "Ctrl+Enter 发送",
+                    Modifier.align(Alignment.CenterVertically), style = MaterialTheme.typography.labelSmall, color = muted)
+
                 MotionTextButton(onClick = {
                     if (state.draft.isBlank()) state.parent = null
                     state.composing = false
                 }, enabled = !state.busy) { Text("收起") }
-                MotionButton(onClick = state::send, enabled = canSend) { Text(if (state.busy) "正在处理…" else "发送") }
+                MotionButton(onClick = state::send, enabled = canSend) {
+                    Text(if (state.sending) "发送中…" else "发送", Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                }
             }
         } else if (thread?.canPost == true) {
             MotionTextButton(onClick = { state.composing = true }, enabled = !state.busy,

@@ -471,11 +471,12 @@ internal fun RecentCopyGroupSearches(terms: List<String>, query: String, onChoos
 private fun SearchTagChoice(tag: MangaTag, selected: Boolean, remove: Boolean = false,
     includeProvenance: Boolean = false, showOrigins: Boolean = false, enabled: Boolean = true, onClick: () -> Unit) {
     val colors = MaterialTheme.colorScheme
+    val ink = topicTagInk(tag.name.trim().hashCode())
     val desktop = platformKind == PlatformKind.DESKTOP
     val interaction = remember(tag.path) { MutableInteractionSource() }
     val origins = if (includeProvenance && !remove) tag.providerPaths.keys else emptySet()
     val copyCount = tag.count?.takeIf { it >= 0 && "copy" in origins }
-    Box(Modifier.heightIn(min = if (desktop) 36.dp else 48.dp)
+    Box(Modifier.heightIn(min = if (desktop) 36.dp else 44.dp)
         .toggleable(selected, interactionSource = interaction, indication = null, role = Role.Checkbox, enabled = enabled,
             onValueChange = { onClick() })
         .motionPress(interaction, enabled = enabled, pressedScale = .97f)
@@ -486,20 +487,19 @@ private fun SearchTagChoice(tag: MangaTag, selected: Boolean, remove: Boolean = 
         },
         contentAlignment = Alignment.Center) {
         Row(Modifier.clip(RoundedCornerShape(if (desktop) 8.dp else 10.dp))
-            .background(if (selected) colors.primary.copy(alpha = if (desktop) .13f else .10f)
-                else colors.onSurface.copy(alpha = if (desktop) .045f else .025f))
-            .padding(horizontal = 10.dp, vertical = if (desktop) 5.dp else 7.dp),
+            .background(ink.copy(alpha = if (selected) .13f else .055f))
+            .padding(horizontal = 8.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
             if (selected && (!remove || !desktop)) Icon(if (remove) Icons.Outlined.Close else Icons.Outlined.Check,
-                null, Modifier.size(12.dp), tint = colors.primary)
+                null, Modifier.size(12.dp), tint = ink)
             Text(tag.name, fontSize = 13.sp, lineHeight = 18.sp,
-                color = if (selected) colors.primary else colors.onSurface,
+                color = ink,
                 maxLines = 2, overflow = TextOverflow.Ellipsis)
-            if (remove && desktop) Icon(Icons.Outlined.Close, null, Modifier.size(13.dp), tint = colors.primary)
+            if (remove && desktop) Icon(Icons.Outlined.Close, null, Modifier.size(13.dp), tint = ink)
             if (showOrigins) origins.filterNot { it == "copy" && copyCount != null }.forEach { origin ->
                 ReviewSourceMark(origin, size = 12.dp)
             }
-            copyCount?.let { count ->
+            if (showOrigins) copyCount?.let { count ->
                 ReviewSourceMark("copy", size = 12.dp)
                 Text(count.toString(), style = mangaMetricValueStyle(12.sp, 17.sp),
                     color = colors.onSurfaceVariant, maxLines = 1)

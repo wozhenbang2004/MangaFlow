@@ -22,10 +22,8 @@ import dev.mangaflow.anime.canonicalBangumiId
 import dev.mangaflow.anime.canonicalDoubanId
 import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.imagePlatformContext
-import dev.mangaflow.ui.MediaCoverFallback
 import dev.mangaflow.ui.MediaCoverLoading
 import dev.mangaflow.ui.MediaCoverRetry
-import dev.mangaflow.ui.MediaCoverSection
 import dev.mangaflow.ui.MediaJacketScale
 import dev.mangaflow.ui.mangaCoverCard
 import dev.mangaflow.ui.mediaCoverUsable
@@ -135,16 +133,16 @@ internal fun AnimePoster(entry: AnimeLibraryEntry, modifier: Modifier = Modifier
 @Composable
 internal fun AnimePoster(
     choices: List<AnimeCover>, title: String, modifier: Modifier = Modifier,
-    credit: String = "", retry: Boolean = false, contentScale: ContentScale = MediaJacketScale,
+    retry: Boolean = false, contentScale: ContentScale = MediaJacketScale,
     loadArtwork: Boolean = true,
 ) {
     AnimeCoverImage(choices, title, modifier.mangaCoverCard(10.dp, shadowRadius = 6.dp),
-        credit = credit, retry = retry, contentScale = contentScale, loadArtwork = loadArtwork)
+        retry = retry, contentScale = contentScale, loadArtwork = loadArtwork)
 }
 
 @Composable
 internal fun AnimeCoverImage(
-    choices: List<AnimeCover>, title: String, modifier: Modifier, credit: String = "",
+    choices: List<AnimeCover>, title: String, modifier: Modifier,
     retry: Boolean = false, fade: Boolean = false, contentScale: ContentScale = MediaJacketScale,
     loadArtwork: Boolean = true,
 ) {
@@ -158,8 +156,8 @@ internal fun AnimeCoverImage(
     val cover = session.current(choices)
     val revision = session.revision
     Box(modifier.background(MaterialTheme.colorScheme.surfaceContainerLow), contentAlignment = Alignment.Center) {
+        MediaCoverLoading()
         if (cover == null) {
-            MediaCoverFallback(title, MediaCoverSection.ANIME, credit = credit)
             if (retry && choices.isNotEmpty()) BoxWithConstraints(Modifier.matchParentSize()) {
                 // Keep small posters a single, predictable work target.
                 if (maxWidth >= 86.dp && maxHeight >= 126.dp)
@@ -174,7 +172,6 @@ internal fun AnimeCoverImage(
                 ImageRequest.Builder(imagePlatformContext(context)).animePosterRequest(cover, revision)
                     .crossfade(if (crossfade) MangaMotion.Content else 0).build()
             }
-            MediaCoverLoading()
             AsyncImage(request, null, Modifier.fillMaxSize(), contentScale = contentScale,
                 onSuccess = {
                     val image = it.result.image

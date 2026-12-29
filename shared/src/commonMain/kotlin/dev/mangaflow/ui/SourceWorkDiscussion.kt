@@ -146,6 +146,18 @@ internal fun SourceCapabilityComments(
         }
         if (!lane.initialized && lane.failure == null) load(0)
     }
+    val nearEnd by remember(lane) {
+        derivedStateOf {
+            val layout = lane.position.layoutInfo
+            layout.totalItemsCount > 0 &&
+                (layout.visibleItemsInfo.lastOrNull()?.index ?: -1) >= layout.totalItemsCount - 4
+        }
+    }
+    // Re-arm on real new rows, never spin through a source repeating the same page.
+    LaunchedEffect(lane, active, nearEnd, lane.rows.size) {
+        if (active && nearEnd && lane.rows.isNotEmpty() && !lane.loading && lane.failure == null)
+            lane.nextPage?.let { load(it) }
+    }
     Column(modifier.motionInputGate(active)) {
         val desktop = platformKind == PlatformKind.DESKTOP
         if (works.size > 1) androidx.compose.runtime.key(works.map { it.source.id to it.manga.id }) {
@@ -171,7 +183,7 @@ internal fun SourceCapabilityComments(
                 contentPadding = PaddingValues(start = 16.dp, end = if (desktop) 28.dp else 16.dp,
                     top = 6.dp, bottom = bottomPadding + 16.dp)) {
                 if (lane.rows.isEmpty() && (lane.loading || !lane.initialized && lane.failure == null))
-                    item(key = "work-comments-loading") { QuietLoading("正在读取作品评论…") }
+                    item(key = "work-comments-loading") { CommentListSkeleton() }
                 if (lane.initialized && lane.rows.isEmpty() && !lane.loading && lane.failure == null)
                     item(key = "work-comments-empty") { Text("暂无作品评论", style = MaterialTheme.typography.bodySmall,
                         color = colors.onSurfaceVariant) }

@@ -154,7 +154,7 @@ private fun GalRecentRows(
                     onSecondary = { onChoose(game, active, false) },
                     coverRatio = if (game.cover.isNullOrBlank() && !game.artwork.isNullOrBlank()) 1.7f else 2f / 3f,
                     cover = { frame ->
-                        Box(frame) { GalCoverPicture(art, game.title, Modifier.fillMaxSize(), cacheOnly = true) }
+                        Box(frame) { GalCoverPicture(art, Modifier.fillMaxSize(), cacheOnly = true) }
                     },
                 )
             }

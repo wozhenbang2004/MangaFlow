@@ -556,7 +556,7 @@ internal fun DetailCatalog(
     }
     // Each book observes only its own cover state; completing one image does not invalidate its siblings.
     val volumeCovers = remember(mangaId) { linkedMapOf<String, MutableState<VolumeCoverState>>() }
-    val coverPermits = remember(mangaId) { if (desktop) null else Semaphore(2) }
+    val coverPermits = remember(mangaId) { if (desktop) null else Semaphore(8) }
 
     val motion = LocalMotionEnabled.current
     val showBusy = rememberDelayedBusy(loading)

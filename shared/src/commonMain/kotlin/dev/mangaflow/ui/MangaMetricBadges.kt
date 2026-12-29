@@ -84,7 +84,7 @@ internal val LocalMangaMetricsVisible = compositionLocalOf { true }
 
 /** Subscribe at the score's own scope; another book's response must not redraw the app. */
 @Composable
-internal fun observedMangaMetrics(manga: Manga, requestDelay: Long = 180L): List<MangaMetric> {
+internal fun observedMangaMetrics(manga: Manga, requestDelay: Long = 48L): List<MangaMetric> {
     val state = LocalMangaMetrics.current
     if (!LocalMangaMetricsVisible.current) {
         // Keep the last ink during an exit transition without holding a provider lease.

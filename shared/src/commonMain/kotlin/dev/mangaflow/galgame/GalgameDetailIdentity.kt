@@ -41,7 +41,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import dev.mangaflow.ui.MediaCoverFallback
 import dev.mangaflow.ui.MediaCoverLoading
 import dev.mangaflow.ui.MediaCoverRetry
 import dev.mangaflow.ui.MediaCoverSection
@@ -331,14 +330,12 @@ internal fun GalLocalIdentity(
             }, horizontalArrangement = Arrangement.spacedBy(gap), verticalAlignment = Alignment.CenterVertically) {
                 if (showCover) Box(Modifier.size(width, width * 1.44f).clip(RoundedCornerShape(10.dp))
                     .background(colors.surfaceVariant), contentAlignment = Alignment.Center) {
-                    when {
-                        art != null -> art.Draw(Modifier.fillMaxSize(), ContentScale.Fit, "作品封面")
-                        picture.source != null -> MediaCoverLoading()
-                        else -> {
-                            MediaCoverFallback(game.title, MediaCoverSection.GALGAME, miniature = true)
-                            MediaCoverRetry(Modifier.align(Alignment.BottomEnd), game.title,
-                                enabled = interactive, onRetry = picture::retry)
-                        }
+                    if (art != null) art.Draw(Modifier.fillMaxSize(), ContentScale.Fit, "作品封面")
+                    else {
+                        MediaCoverLoading()
+                        if (picture.source == null && picture.canRetry) MediaCoverRetry(
+                            Modifier.align(Alignment.BottomEnd), game.title,
+                            enabled = interactive, onRetry = picture::retry)
                     }
                 }
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {

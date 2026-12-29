@@ -288,6 +288,7 @@ import dev.mangaflow.storage.ReaderTheme
 import dev.mangaflow.storage.ReadingMode
 import dev.mangaflow.ui.LiquidGlassSurface
 import dev.mangaflow.ui.LibraryRestoreStatus
+import dev.mangaflow.ui.MediaCoverLoading
 import dev.mangaflow.ui.PopupAnchor
 import dev.mangaflow.ui.CompactGlassPopover
 import dev.mangaflow.ui.ChapterSourcePicker
@@ -347,7 +348,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import dev.mangaflow.reader.ReaderZoomableImage as ZoomableAsyncImage
 import dev.mangaflow.reader.rememberReaderImageState as rememberZoomableImageState
 
@@ -597,8 +597,10 @@ fun ReaderScreen(
     val discussionEnd = remember(chapterId) { PopupAnchor() }
     var discussionOrigin by remember(chapterId) { mutableStateOf<Rect?>(null) }
     fun openDiscussion(anchor: PopupAnchor) {
+        if (!commentsAvailable || !readerForeground) return
         discussionOrigin = anchor.bounds()
         showComments = true
+        discussionState?.ensureLoaded()
     }
     LaunchedEffect(commentsAvailable) { if (!commentsAvailable) showComments = false }
     var showSpreadAdjustment by remember(manifestOwner) { mutableStateOf(false) }
@@ -1282,6 +1284,7 @@ fun ReaderScreen(
             visible = showPageNavigator, embedded = embedded, focusRequest = pageFocusRequest,
             numbersOnly = numbersOnly, onNumbersOnly = { numbersOnly = it },
             pages = pages,
+            originalRequests = sharedPrefetchRequests,
             headers = headers,
             sourceId = chapter.sourceId,
             resolvePage = resolvePage,
@@ -3968,7 +3971,7 @@ private data class ReaderDownloadAvailability(val generation: String, val status
 
 private data class PrefetchWindow(
     val first: Int, val last: Int, val composed: Set<Int>, val inFlight: Set<Int>, val enabled: Boolean,
-    val visibleReady: Boolean, val ahead: Int, val behind: Int, val prefetchMode: PrefetchMode,
+    val visibleReady: Boolean, val overlap: Int, val ahead: Int, val behind: Int, val prefetchMode: PrefetchMode,
     val position: Float, val bytes: Long, val parallel: Int, val decoded: Int,
     val viewport: IntSize, val checking: Set<Int>, val resolving: Set<Int>, val resolvedCount: Int,
     val resolveParallel: Int, val decodeParallel: Int, val decodeEnabled: Boolean, val foregroundActive: Boolean,
@@ -3977,6 +3980,16 @@ private data class PrefetchWindow(
     val groups: List<PageSpread>?, val layoutKey: Any?, val originalCacheRevision: Long, val diskWaitReason: String?,
     val prepareEnhancementAhead: Boolean, val download: ReaderDownloadAvailability?, val rightToLeft: Boolean,
 )
+
+/** Give each visible page first claim on a resolver and a source slot. Until the
+ * first frame is readable, only the nearest originals can use the remaining capacity.
+ * Admission still checks the source cooldown, live permits and byte reservations. */
+private fun ExperienceBudget.readerOverlap(first: Int, last: Int): Int {
+    if (!foreground || mode == ExperienceMode.ECO || first < 0 || last < first ||
+        adjacentPrefetchBytes <= 0L || prefetchRequests <= 1) return 0
+    val visible = last - first + 1
+    return minOf(prefetchRequests, sourceParallelism - visible, resolveRequests - visible).coerceAtLeast(0)
+}
 
 /** Only navigation and policy change membership. A transfer starting or completing does
  * not rebuild the original/preview queues, even for an entire unbounded chapter. */
@@ -4223,7 +4236,7 @@ internal fun AdjacentPagePrefetch(
             }
             val ticket = tracker?.begin(index, stage, owner) ?: 0L
             allTickets[index to stage] = ticket
-            return PrefetchWork(experience::wakeAdmissions, observe = {
+            return PrefetchWork(experience::wakeAdmissions, adjacent = true, observe = {
                 tracker?.observe(index, ticket, it)
                 tracker?.transfer(index, ticket, it)
             })
@@ -4512,7 +4525,7 @@ internal fun AdjacentPagePrefetch(
                 val (first, last) = visible()
                 PrefetchWindow(first, last, currentComposed.keys.toSet(), transfers(), prefetchEnabled,
                     readerRangeSettled(pages, first, last, currentLoaded, currentFailedLoads),
-                    currentBudget.prefetchAhead, currentBudget.prefetchBehind, currentOverrides.prefetchMode,
+                    currentBudget.readerOverlap(first, last), currentBudget.prefetchAhead, currentBudget.prefetchBehind, currentOverrides.prefetchMode,
                     ((currentPosition?.invoke() ?: first.toFloat()) * 10f).roundToInt() / 10f,
                     currentBudget.adjacentPrefetchBytes, currentBudget.prefetchRequests,
                     currentBudget.decodedPrefetchPages, IntSize(currentViewportWidth(), currentHeight),
@@ -4649,8 +4662,8 @@ internal fun AdjacentPagePrefetch(
                 // A remounted current image can temporarily be unready. Keep existing
                 // original resolution and transfers within the same observation window;
                 // cancelling their local lookup on every turn can starve the transfer queue.
-                // A turn pauses new admissions without clearing targets, counters or jobs
-                // whose original or preview is still inside the live window.
+                // While the visible page loads, only new work is narrowed to the closest
+                // originals. Existing in-window transfers retain their ownership.
                 val retainedOriginals = if (retainOriginalsAcrossLayouts && window.enabled &&
                     window.foregroundActive && window.bytes > 0L) pending().intersect(observationWindow) else emptySet()
                 (pending() + checks.keys).filter { it !in desired && it !in foreground &&
@@ -4785,10 +4798,16 @@ internal fun AdjacentPagePrefetch(
                     }
                     retryAfter.remove(key)
                 }
-                if (!window.visibleReady) return@collectLatest
-                // Resolution owns a small independent queue and never suspends this window collector.
-                for (index in resolveDesired) {
-                    if (resolutionJobs.size >= window.resolveParallel) break
+                // Let cache lookup and original transfer overlap the first visible request.
+                // Keep the same window and byte receipt, never racing a second foreground GET.
+                val opening = if (window.visibleReady) null else {
+                    if (!window.enabled || !window.foregroundActive || !writable || window.overlap <= 0) return@collectLatest
+                    networkDesired.take(window.overlap)
+                }
+                val resolveLimit = if (opening == null) window.resolveParallel else window.overlap
+                val transferLimit = if (opening == null) window.parallel else window.overlap
+                for (index in opening ?: resolveDesired) {
+                    if (resolutionJobs.size >= resolveLimit) break
                     if (index in resolvedAttempts || index in resolutionJobs) continue
                     if (pageLimits[index to PrefetchStage.RESOLVING]?.limitRaised(window.runtime) == false) continue
                     if (capacityDeferred[index to PrefetchStage.RESOLVING]?.let {
@@ -4800,7 +4819,7 @@ internal fun AdjacentPagePrefetch(
                         try {
                             val resource = token.during(PrefetchStage.RESOLVING) {
                                 experience.withResolveAdmission({ token.isForeground },
-                                    { token.admission(PrefetchStage.RESOLVING, it) }) { resolvePage(pages[index]) }
+                                    { token.admission(PrefetchStage.RESOLVING, it) }, adjacent = true) { resolvePage(pages[index]) }
                             }
                             currentCoroutineContext().ensureActive()
                             if (resolutionJobs[index] !== owned) return@launch
@@ -4866,18 +4885,18 @@ internal fun AdjacentPagePrefetch(
                 // When parallel bodies competed for the same bytes, let the nearest
                 // affordable replay finish before inviting more optional transfers.
                 val replay = budgetDeferred.takeIf { it.isNotEmpty() }?.let { waits ->
-                    networkDesired.firstOrNull { index -> index !in originalFinished && !transferring(index) &&
+                    (opening ?: networkDesired).firstOrNull { index -> index !in originalFinished && !transferring(index) &&
                         resolvedPages[index] != null && waits[index]?.let { it.replayBytes != null && it.fits(byteWindow) } == true }
                 }
                 val optionalTransfers = transfers() - foreground - promoted
                 if (windowReplayPage?.let { it in optionalTransfers } != true) windowReplayPage = null
                 val currentWindow = budgetOwner == networkDesired && budgetLimit == window.bytes
-                val transferTargets = if (replay == null) networkDesired else setOf(replay)
+                val transferTargets = if (replay == null) opening ?: networkDesired else setOf(replay)
                 for (index in transferTargets) {
                     // A changed capacity still waits for the preceding receipt to settle.
                     if (!writable || !currentWindow || windowReplayPage != null ||
                         replay != null && optionalTransfers.isNotEmpty()) break
-                    if (requests.size + scriptRequests.size >= window.parallel || byteWindow.remaining <= 0L) break
+                    if (requests.size + scriptRequests.size >= transferLimit || byteWindow.remaining <= 0L) break
                     if (index in originalFinished || transferring(index)) continue
                     val resource = resolvedPages[index] ?: continue
                     // A due retry may have waited for a request slot after clearing finished.
@@ -5014,6 +5033,8 @@ internal fun AdjacentPagePrefetch(
                         }
                     }
                 }
+                // The visible page keeps the entire decode budget through first paint.
+                if (!window.visibleReady) return@collectLatest
                 // Inspect existing originals, then warm the exact preview when the decode
                 // budget allows it. Unresolved network pages do not occupy decoder slots.
                 for (index in targets.decodeOrder) {
@@ -5152,6 +5173,7 @@ private fun ReaderPage(
     val repair = LocalReaderPageRepair.current
     val repairController = repair?.controller
     val replacement = repair?.state?.replacements?.get(page.index)
+    var replacementReady by remember(replacement, page, headers, sourceId) { mutableStateOf(false) }
     val effectivePage = replacement?.page ?: page
     val effectiveHeaders = if (effectivePage.sourceRouteId.isNotBlank()) emptyMap() else replacement?.headers ?: headers
     val effectiveSource = effectivePage.sourceRouteId.ifBlank { replacement?.variant?.sourceId ?: sourceId }
@@ -5185,6 +5207,7 @@ private fun ReaderPage(
                 onQuickSwitch, { anchor -> onMoreSources(replacement, anchor) }, onRepairPage, externalRetrySerial,
                 allowManualCacheRefresh = replacement == null,
                 onLoadChanged = { ready ->
+                    if (replacement != null) replacementReady = ready
                     if (ready) {
                         repair?.onRescue?.invoke(page.index, false)
                         if (replacement == null) repair?.controller?.succeeded(page.index)
@@ -5210,7 +5233,7 @@ private fun ReaderPage(
                 onSlowWaiting = { waiting -> repair?.onRescue?.invoke(page.index, waiting && isVisible()) },
             )
         }
-        if (replacement != null && repair != null) {
+        if (replacementReady && replacement != null && repair != null) {
             TextButton(onClick = { repair.controller.select(page.index, replacement.variant) },
                 modifier = Modifier.align(Alignment.TopEnd).padding(6.dp).heightIn(min = 44.dp)) {
                 ChapterSourceLogo(replacement.variant.sourceId, replacement.variant.sourceName, Modifier.size(16.dp))
@@ -5348,14 +5371,6 @@ private fun ReaderPageImage(
         if (pageVisible && attempt.acceptsResult) {
             preparationTicket = preparationTracker?.begin(page.index, PrefetchStage.QUEUED)
             preparationWork.promote()
-            if (!handoffCaptured) {
-                // A composed future page may acquire a prefetch after its first composition.
-                // Freeze the exact request at first visibility, including explicit retry settlement.
-                pendingPrefetch = latestPrefetch
-                joiningPrefetch = pendingPrefetch != null
-                if (reload == 0) pendingPrefetch?.work?.promote()
-                handoffCaptured = true
-            }
         } else {
             preparationTicket?.let { preparationTracker?.finish(it) }
             preparationTicket = null
@@ -5435,8 +5450,7 @@ private fun ReaderPageImage(
             bypassPrefetchCache = rejectedCacheKey
         }
     }
-    // Capture finishes in a separate effect after first visibility. Start this sampler in the
-    // same composition as the join, so it sees that exact request even on a fast page turn.
+    // Start the sampler alongside the join, after capturing the exact first-visible request.
     LaunchedEffect(attempt, pageVisible, handoffCaptured, loading, error) {
         slowLoading = false
         // Composition can prepare an offscreen page; only a visible foreground wait owns this deadline.
@@ -5522,8 +5536,16 @@ private fun ReaderPageImage(
     }
     var detailStatus by remember(originalCacheIdentity, reload) { mutableStateOf<ReaderDetailStatus?>(null) }
     var detailRetry by remember(originalCacheIdentity, reload) { mutableIntStateOf(0) }
-    LaunchedEffect(attempt, attempt.stopped, pageVisible, handoffCaptured) {
-        if (!attempt.acceptsResult || !pageVisible || !handoffCaptured || resolvedPage != null) return@LaunchedEffect
+    LaunchedEffect(attempt, attempt.stopped, pageVisible) {
+        if (!attempt.acceptsResult || !pageVisible || resolvedPage != null) return@LaunchedEffect
+        if (!handoffCaptured) {
+            // A composed future page may acquire a prefetch before first visibility.
+            // Capture it once and begin resolution now, without an extra composition.
+            pendingPrefetch = latestPrefetch
+            joiningPrefetch = pendingPrefetch != null
+            if (reload == 0) pendingPrefetch?.work?.promote()
+            handoffCaptured = true
+        }
         loadChanged(false)
         loading = true
         error = null
@@ -6091,6 +6113,7 @@ private fun ReaderPageNavigatorDialog(
     embedded: Boolean,
     focusRequest: Int,
     pages: List<Page>,
+    originalRequests: Map<Int, ReaderPagePrefetch>,
     headers: Map<String, String>,
     sourceId: String,
     resolvePage: ReaderPageResolver,
@@ -6138,7 +6161,6 @@ private fun ReaderPageNavigatorDialog(
                 val allGrid = rememberLazyGridState(initialFirstVisibleItemIndex = currentIndex)
                 val favoriteGrid = rememberLazyGridState()
                 val grid = if (favoritesOnly) favoriteGrid else allGrid
-                val scrolling = remember(grid) { { grid.isScrollInProgress } }
                 // A large inspector can fit dozens of pages. Limit materialization and Coil
                 // together, leaving room for the actual reader in a docked workspace.
                 val previewSlots = remember(context, resolvePage) {
@@ -6292,7 +6314,8 @@ private fun ReaderPageNavigatorDialog(
                                 Box(Modifier.fillMaxWidth().aspectRatio(.7f)
                                     .clip(RoundedCornerShape(8.dp)).background(colors.surfaceVariant)) {
                                     ReaderNavigatorPreview(page, headers, sourceId, resolvePage, retryPage, previewSlots,
-                                        active = showPreviews && measured, resumed = resumed, scrolling = scrolling)
+                                        originalRequests = originalRequests,
+                                        active = showPreviews && measured, resumed = resumed)
                                     if (!desktop || selected || hovered || focused || page.index in collectedPages) {
                                         MotionIconButton(onClick = { onToggleCollection(page.index) }, enabled = visible,
                                             modifier = Modifier.align(Alignment.TopEnd).size(48.dp)) {
@@ -6362,9 +6385,9 @@ private fun ReaderNumberCell(index: Int, selected: Boolean, enabled: Boolean, hi
 @Composable
 private fun ReaderNavigatorPreview(
     page: Page, headers: Map<String, String>, sourceId: String, resolvePage: ReaderPageResolver,
-    retryPage: ReaderPageResolver, slots: Semaphore, active: Boolean, resumed: Boolean, scrolling: () -> Boolean,
+    retryPage: ReaderPageResolver, slots: Semaphore, active: Boolean, resumed: Boolean,
+    originalRequests: Map<Int, ReaderPagePrefetch>,
 ) {
-    val isScrolling by rememberUpdatedState(scrolling)
     val context = LocalContext.current
     val android = platformKind == PlatformKind.ANDROID
     val paused = android && !resumed
@@ -6397,13 +6420,15 @@ private fun ReaderNavigatorPreview(
                 return@LaunchedEffect
             }
             if (image != null || failed) return@LaunchedEffect
-            // A fast fling crosses many rows before an image request can pay off.
-            // Wait outside the permits. Slow scrolling still gets previews, and neither
-            // a manual retry nor an already admitted request waits for the grid to stop.
-            if (requestedRetry == handledRetry && isScrolling()) {
-                withTimeoutOrNull(160L) { snapshotFlow { isScrolling() }.first { !it } }
-                currentCoroutineContext().ensureActive()
+            // The map belongs to this exact chapter manifest and header set. Share a
+            // running original before taking a thumbnail slot. A scroll away only
+            // cancels this wait, never the reader's transfer. Skip queued speculation.
+            if (replacement == null && requestedRetry == handledRetry && page.isReaderRemoteImage()) {
+                val original = originalRequests[page.index]
+                if (original != null && original.work.snapshot().admitted) original.request.job.join()
             }
+            // Only measured visible cells are active. Leaving the grid cancels their
+            // wait for a permit, so a new row can start even during a scroll.
             val loaded = try {
                 val result = slots.withPermit {
                     dev.mangaflow.data.foregroundRequest("书页预览") {
@@ -6454,7 +6479,7 @@ private fun ReaderNavigatorPreview(
                         tint = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             } else if (active) {
-                Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                MediaCoverLoading(Modifier.semantics { contentDescription = "$label，正在读取预览" })
             }
         }
     }
@@ -6941,7 +6966,7 @@ private fun ReaderProgressSlider(
     }
 }
 
-/** Only a deliberate pause on the ruler can touch Coil's memory LRU. */
+/** Read just the current ruler target from memory. Scrubbing never dispatches a request. */
 @Composable
 private fun ReaderScrubPreview(group: PageSpread, rightToLeft: Boolean) {
     val owner = LocalReaderPreparationTracker.current ?: return
@@ -6950,12 +6975,6 @@ private fun ReaderScrubPreview(group: PageSpread, rightToLeft: Boolean) {
     if (repairs?.containsKey(group.first) == true || repairs?.containsKey(group.last) == true) return
     val context = LocalContext.current
     val imageContext = imagePlatformContext(context)
-    var ready by remember(owner, context, group) { mutableStateOf(false) }
-    LaunchedEffect(owner, context, group) {
-        delay(125L)
-        ready = true
-    }
-    if (!ready) return
     val painters = remember(owner, context, group) {
         val cache = SingletonImageLoader.get(imageContext).memoryCache ?: return@remember null
         (group.first..group.last).map { page ->

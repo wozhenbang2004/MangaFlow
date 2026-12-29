@@ -36,6 +36,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.collect
@@ -140,8 +141,8 @@ internal fun Modifier.browseIntentWarmup(
     val policy = remember(context) { ExperiencePolicyStore.get(context) }
     var attempted by remember(repository, manga.id) { mutableStateOf(false) }
     LaunchedEffect(repository, manga.id, interaction, policy) {
-        // Observe all three signals once, outside composition. A press on an already
-        // focused or hovered card does not restart the delay or its admitted job.
+        // Press bypasses hover dwell. A release hands the live read to the opening directory.
+        // Scroll cancellation still retires the speculative job.
         val contacts = mutableSetOf<Interaction>()
         var pending: Job? = null
         interaction.interactions.collect { event ->
@@ -154,12 +155,13 @@ internal fun Modifier.browseIntentWarmup(
                 else -> return@collect
             }
             if (contacts.isEmpty()) {
-                pending?.cancel()
+                if (event !is PressInteraction.Release || !attempted) pending?.cancel()
                 pending = null
-            } else if (pending == null && !attempted) pending = launch {
-                delay(180L)
-                policy.state.map { it.browseWarmup }.distinctUntilChanged().collectLatest { allowed ->
-                    if (!allowed || attempted) return@collectLatest
+            } else if (!attempted && (pending == null || event is PressInteraction.Press)) {
+                pending?.cancel()
+                pending = launch {
+                    if (event !is PressInteraction.Press) delay(90L)
+                    if (!policy.state.value.browseWarmup || attempted) return@launch
                     try {
                         withTimeoutOrNull(2_500L) {
                             policy.withBrowseWarmupAdmission(manga.sourceId) {
@@ -249,7 +251,7 @@ internal fun HistoryCoverWarmup(
     }
 }
 
-/** At most the next row of already-listed covers; this never discovers/fetches other works. */
+/** Warm one viewport in the travel direction. Never request work outside the current list. */
 @Composable
 private fun BrowseCoverWarmup(
     content: Any, repository: MangaRepository, owner: Any, count: Int,
@@ -270,8 +272,7 @@ private fun BrowseCoverWarmup(
                     wasMoving = true
                     return@window
                 }
-                delay(180L)
-                // Delay even the history flattening until a real row remains in view.
+                // The viewport already suppresses intermediate scroll positions.
                 val items = retained ?: withContext(Dispatchers.Default) { books() }.also { retained = it }
                 val first = withContext(Dispatchers.Default) { visible.firstBook(items, itemKey) } ?: return@window
                 val old = previousFirst
@@ -280,32 +281,39 @@ private fun BrowseCoverWarmup(
                 previousFirst = first
                 val budget = policy.state.value
                 if (!budget.browseWarmup) return@window
-                val maximum = minOf(budget.prefetchBytes / 8L, 2L * 1024L * 1024L)
+                val maximum = minOf(budget.prefetchBytes / 4L, 12L * 1024L * 1024L)
                 if (maximum <= 0L) return@window
                 val bytes = PrefetchByteBudget(maximum)
                 val indexes = if (backwards) (first - 1 downTo 0)
                     else (first + visible.keys.size until items.size)
-                for (index in indexes.take(count.coerceIn(1, 4))) {
-                    if (!policy.state.value.browseWarmup || bytes.remaining <= 0L) break
-                    val manga = items[index]
-                    if (repository is UnifiedMangaRepository && !repository.canWarm(manga)) continue
-                    val url = manga.requestCoverUrl()
-                    if (!url.startsWith("https:")) continue
-                    try {
-                        withTimeoutOrNull(2_500L) {
-                            val headers = repository.imageHeaders(manga.id, "")
-                            val page = Page(0, url)
-                            val cacheKey = readerPageCacheKey(page, headers, manga.sourceId)
-                            if (cacheKey !in warmed && prefetchOriginalPage(context, page, headers, manga.sourceId, bytes)) {
-                                // A cancelled or declined warm is still eligible when the list settles again.
-                                warmed.add(cacheKey)
-                                if (warmed.size > 24) warmed.remove(warmed.first())
+                val ahead = maxOf(count, visible.keys.size).coerceIn(1, 16)
+                val scheduled = mutableSetOf<String>()
+                coroutineScope {
+                    for (index in indexes.take(ahead)) {
+                        if (!policy.state.value.browseWarmup || bytes.remaining <= 0L) break
+                        val manga = items[index]
+                        if (repository is UnifiedMangaRepository && !repository.canWarm(manga)) continue
+                        val url = manga.requestCoverUrl()
+                        if (!url.startsWith("https:")) continue
+                        launch {
+                            try {
+                                val headers = repository.imageHeaders(manga.id, "")
+                                val page = Page(0, url)
+                                val cacheKey = readerPageCacheKey(page, headers, manga.sourceId)
+                                if (cacheKey in warmed || !scheduled.add(cacheKey)) return@launch
+                                val received = withTimeoutOrNull(5_000L) {
+                                    prefetchOriginalPage(context, page, headers, manga.sourceId, bytes)
+                                }
+                                if (received == true) {
+                                    warmed.add(cacheKey)
+                                    if (warmed.size > 64) warmed.remove(warmed.first())
+                                }
+                            } catch (cancel: CancellationException) {
+                                throw cancel
+                            } catch (_: Exception) {
+                                // Each visible cell retains its own error and retry state.
                             }
                         }
-                    } catch (cancel: CancellationException) {
-                        throw cancel
-                    } catch (_: Exception) {
-                        // Visible requests keep their normal retry and error ownership.
                     }
                 }
             }

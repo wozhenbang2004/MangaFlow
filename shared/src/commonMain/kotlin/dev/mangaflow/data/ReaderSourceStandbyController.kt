@@ -382,7 +382,7 @@ internal class ReaderSourceStandbyController(
                             foregroundRequest("准备当前页备用来源") { read() }
                         }
                     }
-                } else policy.withPrefetchAdmission(variant.sourceId, 1_048_576L, { false }, waiting, read)
+                } else policy.withPrefetchAdmission(variant.sourceId, 1_048_576L, { false }, waiting, block = read)
             } } finally {
                 // Retire this permit observation even if its source epoch just became invalid.
                 // A replacement reader generation owns another row and must never be touched.

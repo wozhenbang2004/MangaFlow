@@ -214,7 +214,7 @@ internal fun TodayCover(entry: TodayEntry, modifier: Modifier) {
                 val state = remember(game.cover, game.artwork) {
                     GalCoverState(GalCoverImages(game.cover, game.artwork), wide = false)
                 }
-                Box(poster) { GalCoverPicture(state, game.title, miniature = true) }
+                Box(poster) { GalCoverPicture(state) }
             }
             else -> Unit
         }

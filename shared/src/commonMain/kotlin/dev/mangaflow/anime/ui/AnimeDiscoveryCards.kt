@@ -467,7 +467,7 @@ private fun AnimeCompactCoverCard(key: String, title: String, posters: List<Anim
         val desktop = platformKind == PlatformKind.DESKTOP
         Column(click) {
             if (showPoster) Box(Modifier.fillMaxWidth().aspectRatio(2f / 3f)) {
-                AnimePoster(posters, title, Modifier.matchParentSize(), credit = caption, retry = active, loadArtwork = loadArtwork)
+                AnimePoster(posters, title, Modifier.matchParentSize(), retry = active, loadArtwork = loadArtwork)
                 // A provider's actual place in the chart stays with the artwork, even after filtering.
                 if (rank != null) {
                     val colors = MaterialTheme.colorScheme

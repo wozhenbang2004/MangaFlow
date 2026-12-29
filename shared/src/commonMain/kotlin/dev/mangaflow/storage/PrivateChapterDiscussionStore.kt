@@ -6,6 +6,7 @@ import dev.mangaflow.data.SourceKeys
 import dev.mangaflow.json.JSONArray
 import dev.mangaflow.json.JSONObject
 import dev.mangaflow.net.DownloadCategory
+import dev.mangaflow.net.DownloadRouteSnapshot
 import dev.mangaflow.net.DownloadRoutingStore
 import dev.mangaflow.platform.PlatformContext
 import dev.mangaflow.platform.applicationContext
@@ -43,7 +44,15 @@ internal data class PrivateDiscussionSpace(val room: String, val nickname: Strin
 internal data class PrivateChapterComment(val id: String, val nickname: String, val text: String,
     val time: Long, val parentId: String? = null)
 
-internal data class PrivateChapterThread(val rows: List<PrivateChapterComment> = emptyList(), val canPost: Boolean = false)
+/** In-memory only. The validator belongs to exactly the document whose rows are on screen. */
+internal class PrivateChapterThread(
+    val rows: List<PrivateChapterComment>,
+    val canPost: Boolean,
+    val version: WebDavCompanionVersion,
+    val digest: String,
+    val revision: Long,
+    val route: DownloadRouteSnapshot,
+)
 
 /** Separate document family on an explicitly selected private WebDAV directory. */
 internal class PrivateChapterDiscussionStore(context: PlatformContext) {
@@ -51,6 +60,7 @@ internal class PrivateChapterDiscussionStore(context: PlatformContext) {
     private val settings = preferences(application, "mangaflow_private_chapter_discussion")
     private val webDav = WebDavBackupStore.get(application)
     val configuration = webDav.config
+    val connectionRevision = webDav.connectionRevision
 
     fun canConnect(config: WebDavBackupConfig): Boolean = config.configured && config.username.isNotBlank() && config.hasPassword
 
@@ -81,41 +91,61 @@ internal class PrivateChapterDiscussionStore(context: PlatformContext) {
     suspend fun read(key: PrivateChapterKey, config: WebDavBackupConfig, space: PrivateDiscussionSpace): PrivateChapterThread {
         val conversation = conversation(key, space)
         val snapshot = capture(config)
-        val document = webDav.readCompanion(conversation.filename, snapshot, sharedDirectory = true)
-        return decode(document, conversation)
+        return webDav.withCompanionSession(conversation.filename, snapshot, sharedDirectory = true) {
+            decode(read(), conversation, snapshot)
+        }
     }
 
     suspend fun append(key: PrivateChapterKey, config: WebDavBackupConfig, space: PrivateDiscussionSpace,
-        message: PrivateChapterComment): PrivateChapterThread {
+        message: PrivateChapterComment, displayed: PrivateChapterThread, retry: Boolean): PrivateChapterThread {
         require(validMessage(message) && message.nickname == space.nickname) { "评论或回复内容无效。" }
         val conversation = conversation(key, space)
         val snapshot = capture(config)
-        val current = webDav.readCompanion(conversation.filename, snapshot, sharedDirectory = true)
-        val previous = decode(current, conversation)
+        check(displayed.digest == conversation.digest && displayed.revision == snapshot.revision) {
+            "讨论区或连接已更改，请刷新后再发送。"
+        }
         fun PrivateChapterThread.confirmed(): PrivateChapterThread? = rows.firstOrNull { it.id == message.id }?.let { existing ->
             check(existing == message) { "该评论编号已被使用，请刷新讨论。" }
             this
         }
-        previous.confirmed()?.let { return it }
-        check(previous.canPost) { "此讨论区暂时无法写入，请检查服务器版本或容量。" }
-        check(message.parentId == null || previous.rows.any { it.id == message.parentId && it.parentId == null }) {
-            "回复的评论暂不可用，请刷新。"
+        return webDav.withCompanionSession(conversation.filename, snapshot, sharedDirectory = true) {
+            suspend fun latest() = decode(read(), conversation, snapshot)
+
+            // The displayed read already owns a strong If-Match (or an absent-file reservation).
+            // An explicit retry of an uncertain send checks for that UUID before issuing any PUT.
+            var previous = if (retry || displayed.route != snapshot.route) latest() else displayed
+            for (attempt in 0..1) {
+                previous.confirmed()?.let { return@withCompanionSession it }
+                check(!displayed.version.exists || previous.version.exists) { "原讨论已移除，请刷新后再发送。" }
+                check(previous.canPost) { "此讨论区暂时无法写入，请检查服务器版本或容量。" }
+                check(message.parentId == null || previous.rows.any { it.id == message.parentId && it.parentId == null }) {
+                    "回复的评论暂不可用，请刷新。"
+                }
+                val payload = encode(conversation, previous.rows + message)
+                try {
+                    write(payload, previous.version)
+                } catch (cancel: CancellationException) { throw cancel }
+                catch (conflict: WebDavCompanionConflict) {
+                    // Only HTTP 412 proves rejection. Rebase once against the freshly validated rows.
+                    if (attempt != 0) throw conflict
+                    previous = latest()
+                    continue
+                } catch (writeFailure: Exception) {
+                    val receipt = try { latest() }
+                    catch (cancel: CancellationException) { throw cancel }
+                    catch (_: Exception) { null }
+                    return@withCompanionSession receipt?.confirmed()
+                        ?: throw IllegalStateException("发送未确认。请刷新讨论，或重试这条消息。", writeFailure)
+                }
+                break
+            }
+            val receipt = try { latest() }
+            catch (cancel: CancellationException) { throw cancel }
+            catch (failure: Exception) {
+                throw IllegalStateException("发送未确认。请刷新讨论，或重试这条消息。", failure)
+            }
+            receipt.confirmed() ?: error("服务器还未确认这条消息。请刷新讨论后查看。")
         }
-        try {
-            webDav.writeCompanion(conversation.filename, encode(conversation, previous.rows + message),
-                current, snapshot, sharedDirectory = true)
-        } catch (cancel: CancellationException) { throw cancel }
-        catch (writeFailure: Exception) {
-            // A write can succeed remotely after the connection breaks. Check the same message ID before inviting a retry.
-            val receipt = try {
-                decode(webDav.readCompanion(conversation.filename, snapshot, sharedDirectory = true), conversation).confirmed()
-            } catch (cancel: CancellationException) { throw cancel }
-            catch (_: Exception) { null }
-            if (receipt != null) return receipt
-            throw IllegalStateException("发送未确认。请刷新讨论，或重试这条消息。", writeFailure)
-        }
-        val receipt = decode(webDav.readCompanion(conversation.filename, snapshot, sharedDirectory = true), conversation)
-        return receipt.confirmed() ?: error("服务器还未确认这条消息。请刷新讨论后查看。")
     }
 
     private suspend fun capture(expected: WebDavBackupConfig): WebDavTransferSnapshot {
@@ -137,9 +167,11 @@ internal class PrivateChapterDiscussionStore(context: PlatformContext) {
         return Conversation(chapterDiscussionDigest("mangaflow-discussion-v1\u0000${space.room}\u0000${key.digest}"))
     }
 
-    private fun decode(document: WebDavCompanionDocument, conversation: Conversation): PrivateChapterThread {
+    private fun decode(document: WebDavCompanionDocument, conversation: Conversation,
+        snapshot: WebDavTransferSnapshot): PrivateChapterThread {
         val rows = decodeRows(document.payload, conversation)
-        return PrivateChapterThread(rows, canPost = document.writable && rows.size < MAX_COMMENTS)
+        return PrivateChapterThread(rows, document.version.writable && rows.size < MAX_COMMENTS,
+            document.version, conversation.digest, snapshot.revision, snapshot.route)
     }
 
     private fun decodeRows(payload: String?, conversation: Conversation): List<PrivateChapterComment> {

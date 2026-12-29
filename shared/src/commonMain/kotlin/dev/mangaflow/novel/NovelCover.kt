@@ -37,11 +37,9 @@ import dev.mangaflow.experience.sourceNetwork
 import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.imagePlatformContext
 import dev.mangaflow.ui.platform.softwareBitmap
-import dev.mangaflow.ui.MediaCoverFallback
 import dev.mangaflow.ui.FeaturedCoverColors
 import dev.mangaflow.ui.MediaCoverLoading
 import dev.mangaflow.ui.MediaCoverRetry
-import dev.mangaflow.ui.MediaCoverSection
 import dev.mangaflow.ui.mediaCoverUsable
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.MangaMotion
@@ -78,8 +76,8 @@ private fun AsyncImagePainter.State.coverStatus(): CoverStatus = when (this) {
 }
 
 @Composable
-private fun MissingNovelCover(book: NovelBook, miniature: Boolean, retry: (() -> Unit)? = null) {
-    MediaCoverFallback(book.title, MediaCoverSection.NOVEL, credit = book.author, miniature = miniature)
+private fun MissingNovelCover(book: NovelBook, retry: (() -> Unit)? = null) {
+    MediaCoverLoading()
     // A book with no artwork URL has nothing to retry. Small list thumbnails
     // also leave the full hit target to their parent row.
     if (retry != null) Box(Modifier.fillMaxSize(), contentAlignment = Alignment.BottomEnd) {
@@ -114,7 +112,7 @@ internal fun NovelCover(
     val image = rememberNovelCoverRequest(book, refresh = !cacheOnly && retry > 0, sample = onJacket != null,
         cacheOnly = cacheOnly)
     Box(modifier.clipToBounds().background(containerColor.copy(alpha = 1f)), contentAlignment = Alignment.Center) {
-        if (image == null) MissingNovelCover(book, miniature)
+        if (image == null) MissingNovelCover(book)
         else key(book.key, image, retry) {
             var status by remember { mutableStateOf(CoverStatus.LOADING) }
             AsyncImage(model = image, contentDescription = null, modifier = Modifier.fillMaxSize(),
@@ -126,7 +124,7 @@ internal fun NovelCover(
                 })
             when (status) {
                 CoverStatus.LOADING -> MediaCoverLoading()
-                CoverStatus.FAILED -> MissingNovelCover(book, miniature,
+                CoverStatus.FAILED -> MissingNovelCover(book,
                     if (!cacheOnly && canRetry && !miniature) ({ retry++ }) else null)
                 CoverStatus.READY -> Unit
             }
@@ -163,13 +161,13 @@ internal fun rememberNovelDetailCover(book: NovelBook, cacheOnly: Boolean = fals
     return NovelDetailCover(hue) { placement ->
         Box(placement.clipToBounds().background(MaterialTheme.colorScheme.surfaceContainerLow.copy(alpha = 1f)),
             contentAlignment = Alignment.Center) {
-            if (painter == null) MissingNovelCover(book, miniature = false)
+            if (painter == null) MissingNovelCover(book)
             else {
                 val state by painter.state.collectAsState()
                 when (state.coverStatus()) {
                     CoverStatus.READY -> Image(painter, null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
                     CoverStatus.LOADING -> MediaCoverLoading()
-                    CoverStatus.FAILED -> MissingNovelCover(book, miniature = false,
+                    CoverStatus.FAILED -> MissingNovelCover(book,
                         retry = if (cacheOnly) null else ({ retry++ }))
                 }
             }

@@ -15,13 +15,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.chrisbanes.haze.HazeState
-import dev.mangaflow.storage.ReadingProgress
 import dev.mangaflow.ui.motion.motionPress
 
 /** Share only the geometry. Each catalogue owns its identity, scores, progress and actions. */
@@ -67,47 +66,33 @@ internal fun CompactSearchWorkLayout(
     }
 }
 
+/** A single action baseline keeps late scores and extra providers from growing a result. */
 @Composable
 internal fun CompactGlobalSearchRow(
     modifier: Modifier, identity: @Composable () -> Unit, cover: @Composable () -> Unit,
-    progress: ReadingProgress?, resume: (@Composable () -> Unit)?, resumeSource: String? = null,
-    metrics: @Composable () -> Unit, sourceCount: Int, sources: @Composable () -> Unit,
+    sources: @Composable () -> Unit, trailing: (@Composable () -> Unit)?,
+    continuation: Boolean,
 ) {
-    CompactSearchWorkLayout(modifier, cover, identity, details = {
-        if (progress != null && resume != null) SearchReadingPosition(progress, resumeSource, resume)
-        metrics()
-    }, actions = sources, hasContinuation = progress != null && resume != null, manyActions = sourceCount > 2)
-}
-
-@Composable
-private fun SearchReadingPosition(
-    progress: ReadingProgress, resumeSource: String?, resume: @Composable () -> Unit,
-) {
-    val colors = MaterialTheme.colorScheme
-    val location = progress.phoneResumeLocation(caption = "")
-    val fraction = detailReadingFraction(progress)
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+    Row(modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        Column(Modifier.weight(1f).padding(vertical = 3.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            if (!resumeSource.isNullOrBlank()) Text("独立续读 · $resumeSource",
-                style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant,
-                maxLines = 2, overflow = TextOverflow.Ellipsis)
-            if (progress.chapterTitle.isNotBlank())
-                Text(mangaNumberText(progress.chapterTitle), style = MaterialTheme.typography.labelMedium,
-                    color = colors.onSurface, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(mangaNumberText(location), maxLines = 2, overflow = TextOverflow.Ellipsis,
-                    style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
-                    color = colors.onSurfaceVariant)
-                if (fraction != null) Box(Modifier.weight(1f).height(3.dp)
-                    .background(colors.onSurface.copy(alpha = .10f), RoundedCornerShape(2.dp))) {
-                    Box(Modifier.fillMaxWidth(fraction).fillMaxHeight()
-                        .background(colors.primary, RoundedCornerShape(2.dp)))
+        cover()
+        Column(Modifier.weight(1f)) {
+            identity()
+            BoxWithConstraints(Modifier.fillMaxWidth()) {
+                val narrow = maxWidth < 156.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
+                val continuationWidth = maxWidth * .52f
+                if (narrow && continuation) {
+                    Column { sources(); trailing?.invoke() }
+                } else Row(Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Box(Modifier.weight(1f)) { sources() }
+                    if (trailing != null && !narrow) {
+                        if (continuation) Box(Modifier.widthIn(max = continuationWidth)) { trailing() }
+                        else Box(Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) { trailing() }
+                    }
                 }
             }
         }
-        resume()
     }
 }
 

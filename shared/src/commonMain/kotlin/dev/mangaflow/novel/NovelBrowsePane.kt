@@ -136,6 +136,7 @@ import dev.mangaflow.ui.RecoveryHint
 import dev.mangaflow.ui.SearchProviderLine
 import dev.mangaflow.ui.ActionMenuEntry
 import dev.mangaflow.ui.CompactSearchResumeButton
+import dev.mangaflow.ui.CompactGlobalSearchRow
 import dev.mangaflow.ui.CompactSearchWorkLayout
 import dev.mangaflow.ui.DesktopPageHeading
 import dev.mangaflow.ui.DesktopVerticalScrollbar
@@ -1563,9 +1564,10 @@ private fun NovelBrowseResults(
             // numeric ranking. This only selects the manga-style desktop columns.
             val indexed = desktop && !compact && !paired && contentWidth >= 704.dp * scale
             val coverWidth = when {
+                phoneSearch -> 54.dp
                 roomy -> 84.dp
                 paired -> 72.dp
-                (phoneSearch || ranked || latest) && contentWidth >= 88.dp + 152.dp * scale -> 72.dp
+                (ranked || latest) && contentWidth >= 88.dp + 152.dp * scale -> 72.dp
                 compact || maxWidth < 310.dp -> 52.dp
                 else -> 64.dp
             }
@@ -1578,7 +1580,7 @@ private fun NovelBrowseResults(
                     { field.tryAttachedFocus() }
                 }).focusGroup() else Modifier,
                 contentPadding = PaddingValues(horizontal = gutter, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(if (roomy) 14.dp else 8.dp),
+                verticalArrangement = Arrangement.spacedBy(if (phoneSearch) 2.dp else if (roomy) 14.dp else 8.dp),
             ) {
                 if (heading != null) item(key = "novel-heading", span = { GridItemSpan(maxLineSpan) }) {
                     DiscoveryHeading(heading,
@@ -1667,6 +1669,17 @@ private fun NovelBrowseResults(
                                     readingShelf = readingShelf, alternate = alternate)
                                 Box(Modifier.width(174.dp * scale)) { actions() }
                             }
+                        } else if (phoneSearch) {
+                            CompactGlobalSearchRow(row, cover = cover, sources = actions,
+                                continuation = false, trailing = null, identity = {
+                                    Text(searchMatchText(book.title, searchTerm, colors.primary),
+                                        style = browseTitleStyle(16.sp, 21.sp), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                    val note = if (resume != null) listOfNotNull(alternate, "读至", resume.browseLocation()).joinToString(" · ")
+                                        else book.author.ifBlank { book.latest }
+                                    if (note.isNotBlank()) Text(searchMatchText(note, searchTerm, colors.primary),
+                                        style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
+                                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                })
                         } else CompactSearchWorkLayout(
                             modifier = row, cover = cover,
                             identity = { NovelRowIdentity(book, roomy, resume, searchTerm, ranked, reason) },

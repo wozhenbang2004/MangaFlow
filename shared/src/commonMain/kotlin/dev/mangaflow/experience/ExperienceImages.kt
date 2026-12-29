@@ -132,7 +132,7 @@ internal data class PrefetchWorkSnapshot(
 
 /** Ownership can promote one displayed page without lifting the rest of its byte window. */
 internal class PrefetchWork(private val promoted: () -> Unit = {},
-    private val observe: (PrefetchWorkSnapshot) -> Unit = {}) {
+    val adjacent: Boolean = false, private val observe: (PrefetchWorkSnapshot) -> Unit = {}) {
     private val lock = StorageLock()
     private val foreground = atomic(false)
     private var activity = PrefetchWorkSnapshot()
@@ -633,7 +633,7 @@ internal fun initializeExperienceImages(context: PlatformContext) {
             }
             .memoryCache(memory).diskCache(disk)
             .eventListenerFactory { request -> ExperienceImageEvents(policy, request) }
-            .crossfade(160)
+            .crossfade(80)
             .build().also {
                 storage.attach(disk)
                 policy.attachImageLoader(it, memory, disk)
@@ -733,30 +733,44 @@ private class ExperienceImageEvents(
 private class ExperienceImageNetworkClient(
     private val delegate: ExperienceNetworkTransport, private val policy: ExperiencePolicyStore,
 ) : NetworkClient {
-    private class SystemTransport(val value: ExperienceNetworkTransport, val timeouts: ExperienceImageTimeouts) {
+    private data class TransportKey(val route: DownloadRouteSnapshot?, val timeouts: ExperienceImageTimeouts)
+    private class Slot(val value: ExperienceNetworkTransport) {
         var users = 0
         var retired = false
     }
     private val transportLock = StorageLock()
-    private var systemTransport = SystemTransport(delegate, ExperienceImageTimeouts())
+    private val transports = linkedMapOf(TransportKey(null, ExperienceImageTimeouts()) to Slot(delegate))
 
-    private fun acquireSystem(timeouts: ExperienceImageTimeouts): Pair<ExperienceNetworkTransport, () -> Unit> {
+    // Reuse sockets only for identical routes and deadlines. Relay grants retain per-call validation
+    // and tunnel lifetimes. Eviction never shuts down a client while another image is reading its body.
+    private fun acquireTransport(route: DownloadRouteSnapshot, timeouts: ExperienceImageTimeouts): Slot {
+        if (route.relayBinding != null) return Slot(createExperienceNetworkClient(route, timeouts)).apply {
+            users = 1
+            retired = true
+        }
+        val key = TransportKey(route.takeUnless { it.mode == DownloadRouteMode.SYSTEM }, timeouts)
+        var close: Slot? = null
         val slot = synchronized(transportLock) {
-            if (systemTransport.timeouts != timeouts) {
-                val previous = systemTransport
-                val replacement = SystemTransport(createExperienceNetworkClient(timeouts = timeouts), timeouts)
+            val current = transports.remove(key) ?: Slot(createExperienceNetworkClient(key.route, timeouts))
+            transports[key] = current
+            current.users++
+            if (transports.size > 4) {
+                val previous = checkNotNull(transports.remove(transports.keys.first()))
                 previous.retired = true
-                systemTransport = replacement
-                if (previous.users == 0) previous.value.close()
+                if (previous.users == 0) close = previous
             }
-            systemTransport.also { it.users++ }
+            current
         }
-        return slot.value to {
-            synchronized(transportLock) {
-                slot.users--
-                if (slot.retired && slot.users == 0) slot.value.close()
-            }
+        close?.value?.close?.invoke()
+        return slot
+    }
+
+    private fun releaseTransport(slot: Slot) {
+        val close = synchronized(transportLock) {
+            slot.users--
+            slot.retired && slot.users == 0
         }
+        if (close) slot.value.close()
     }
 
     override suspend fun <T> executeRequest(request: NetworkRequest, block: suspend (NetworkResponse) -> T): T {
@@ -780,7 +794,7 @@ private class ExperienceImageNetworkClient(
                     // Admit a bounded attempt; response/body bytes enforce the real ceiling.
                     policy.withPrefetchAdmission(source,
                         minOf(policy.estimatedPageBytes(request.url), remaining.coerceAtLeast(0L)),
-                        { token?.isForeground == true }, waiting) { transfer() }
+                        { token?.isForeground == true }, waiting, adjacent = token?.adjacent == true) { transfer() }
                 } catch (_: PrefetchPromoted) {
                     policy.withImageAdmission(reader = true, source = source, onWaiting = waiting) { transfer() }
                 }
@@ -812,10 +826,9 @@ private class ExperienceImageNetworkClient(
         }
             ?: DownloadRoutingStore.activeDefaultSnapshot()
         val timeouts = policy.state.value.imageTimeouts()
-        val owned = selectedRoute.takeIf { it.mode != DownloadRouteMode.SYSTEM }?.let { createExperienceNetworkClient(it, timeouts) }
-        val system = if (owned == null) acquireSystem(timeouts) else null
+        val transport = acquireTransport(selectedRoute, timeouts)
         try {
-            return (owned?.client ?: requireNotNull(system).first.client).executeRequest(request) responseBlock@{ response ->
+            return transport.value.client.executeRequest(request) responseBlock@{ response ->
                 code = response.code
                 retry = response.headers["Retry-After"]
                 val body = response.body
@@ -886,8 +899,7 @@ private class ExperienceImageNetworkClient(
             failed = true
             throw failure
         } finally {
-            owned?.close?.invoke()
-            system?.second?.invoke()
+            releaseTransport(transport)
             if (accepted > 0L) policy.releasePrefetchBytes(accepted, resourceOwner)
             if (!completed) receipt?.close()
             // Cancellations and local budget stops do not count as a slow/failing source.

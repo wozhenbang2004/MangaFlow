@@ -197,9 +197,8 @@ import dev.mangaflow.ui.CollectionTabs
 import dev.mangaflow.ui.SectionTabViewport
 import dev.mangaflow.ui.DesktopVerticalScrollbar
 import dev.mangaflow.ui.DesktopContextMenuArea
-import dev.mangaflow.ui.MediaCoverFallback
+import dev.mangaflow.ui.MediaCoverLoading
 import dev.mangaflow.ui.MediaCoverRetry
-import dev.mangaflow.ui.MediaCoverSection
 import dev.mangaflow.ui.GlassSurfaceRole
 import dev.mangaflow.ui.LiquidGlassSurface
 import dev.mangaflow.ui.LocalDesktopExteriorNavigationActive
@@ -1705,7 +1704,7 @@ private fun GalDiscoveryIndex(
                         Text((index + 1).toString().padStart(2, '0'), color = if (selected) GalAccent else GalMuted,
                             style = MaterialTheme.typography.labelMedium)
                         Box(Modifier.size(jacket * .78f, jacket).clip(RoundedCornerShape(6.dp)).background(GalPanel)) {
-                            if (visible) GalCoverPicture(picture, game.title, miniature = true,
+                            if (visible) GalCoverPicture(picture,
                                 active = tileInput.mediaActive.value, discoveryPreview = true)
                         }
                         Column(Modifier.weight(1f)) {
@@ -2298,7 +2297,7 @@ private fun GalStageBackdrop(game: GalGame, tileInput: GalTileInput, wide: Boole
             else if (collectionPreview && picture.canRetry) {
                 Box(Modifier.align(Alignment.Center).fillMaxHeight(.86f).aspectRatio(.74f)
                     .clip(RoundedCornerShape(12.dp))) {
-                    MediaCoverFallback(game.title, MediaCoverSection.GALGAME, miniature = true)
+                    MediaCoverLoading()
                 }
             }
             if (picture.canRetry && collectionPreview) MediaCoverRetry(Modifier.align(if (discovery) Alignment.TopEnd else Alignment.BottomEnd),
@@ -3136,7 +3135,7 @@ private fun GalGameList(
                             }
                             if (jacket > 0.dp) Box(Modifier.size(jacket, jacket * 1.36f)
                                 .clip(RoundedCornerShape(8.dp)).background(GalInk.copy(alpha = .07f))) {
-                                if (visible) GalCoverPicture(picture, game.title, miniature = true, active = tileInput.mediaActive.value)
+                                if (visible) GalCoverPicture(picture, active = tileInput.mediaActive.value)
                             }
                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -3296,6 +3295,8 @@ private fun GalCover(
     var focused by remember { mutableStateOf(false) }
     val picture = rememberGalTileCover(game, tileInput, wideTile, visible)
     val imageReady = picture.decoded != null
+    val showOverlayTitle = caption == null && !wideTile && imageReady
+    val separateTitle = caption == null && visible && picture.source == null
     if (preview) GalPreviewRegistration(tileInput, game.id, picture.decoded)
     val emphasis = if (motion && !highContrast && wideTile && picture.decoded?.let {
         picture.images.isScene(it.source) && it.aspect >= 1.35f
@@ -3309,10 +3310,10 @@ private fun GalCover(
     @Composable
     fun Picture(frame: Modifier) {
         Box(frame.background(Color(0xFF272D39))
-            .then(if (caption == null && wideTile && imageReady) Modifier.semantics { contentDescription = game.title } else Modifier)) {
-            if (visible) GalCoverPicture(picture, game.title, credit = game.onlineSource?.title.orEmpty(),
+            .then(if (caption == null && !showOverlayTitle && !separateTitle) Modifier.semantics { contentDescription = game.title } else Modifier)) {
+            if (visible) GalCoverPicture(picture,
                 active = tileInput.mediaActive.value, discoveryPreview = wideTile && preview && tileInput.card(game.id) != null,
-                miniature = caption == null, modifier = if (emphasis != null) Modifier.graphicsLayer {
+                modifier = if (emphasis != null) Modifier.graphicsLayer {
                     val zoom = 1f + .025f * emphasis.value
                     scaleX = zoom
                     scaleY = zoom
@@ -3320,16 +3321,16 @@ private fun GalCover(
             if (caption != null && picture.source == null && picture.canRetry) {
                 MediaCoverRetry(Modifier.align(Alignment.BottomEnd), game.title, enabled, onRetry = picture::retry)
             }
-            if (caption == null && (!wideTile || !imageReady)) {
+            if (showOverlayTitle) {
                 Box(Modifier.fillMaxSize().background(Brush.verticalGradient(
                     .60f to Color.Transparent, 1f to GalNight.copy(alpha = .88f),
                 )))
                 val captionStyle = if (compact) MaterialTheme.typography.labelMedium else MaterialTheme.typography.labelLarge
                 Text(game.title, color = GalInk, style = captionStyle.copy(shadow = GalTitleShadow),
-                    maxLines = if (wideTile || compact) 1 else 2, overflow = TextOverflow.Ellipsis,
+                    maxLines = if (compact) 1 else 2, overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(
                         start = if (compact) 5.dp else 9.dp, end = if (compact) 5.dp else 9.dp,
-                        bottom = if (wideTile || compact) 4.dp else 9.dp))
+                        bottom = if (compact) 4.dp else 9.dp))
             }
             if (local && (game.hidden || game.playStatus != GalPlayStatus.UNMARKED)) {
                 val status = if (game.hidden) "已隐藏" else game.playStatus.title
@@ -3375,6 +3376,14 @@ private fun GalCover(
                         maxLines = if (marker != null || local && tileInput.sort != GalLibrarySort.DEFAULT) 2 else 1,
                         overflow = TextOverflow.Ellipsis)
                 }
+            }
+        } else if (separateTitle) {
+            // Keep artless games identifiable without painting a title inside the image.
+            Column(target) {
+                Picture(Modifier.fillMaxWidth().weight(1f).clip(shape))
+                Text(game.title, Modifier.fillMaxWidth().padding(horizontal = 5.dp, vertical = 2.dp),
+                    color = GalInk, style = MaterialTheme.typography.labelMedium,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         } else Picture(target)
     }

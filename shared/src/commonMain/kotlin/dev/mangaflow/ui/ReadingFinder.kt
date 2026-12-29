@@ -183,6 +183,7 @@ internal fun LibraryFindToolbar(
     val desktop = platformKind == PlatformKind.DESKTOP
     BoxWithConstraints(modifier.widthIn(max = 920.dp).fillMaxWidth().semantics { paneTitle = "查找$scope" }) {
         val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val historyMenu = history && platformKind == PlatformKind.ANDROID
         val inline = maxWidth >= (if (history) 824.dp else 640.dp) * scale
         val countWidth = maxWidth * if (inline) .22f else .32f
         val besideFilters = phone && !history && !inline && maxWidth >= 264.dp * scale
@@ -219,14 +220,21 @@ internal fun LibraryFindToolbar(
                             onFocused()
                         }
                     }
-                    if (!besideFilters) resultCount()
-                    if (inline) filters(Modifier.width((options.size * 88).dp * scale))
+                    if (historyMenu) {
+                        ChoiceMenu(options, selected, onSelect, active, Modifier.widthIn(max = 108.dp),
+                            captions = options.mapIndexed { i, text ->
+                                if (i == selected && count != null) "$text · $count 部" else text
+                            })
+                    } else {
+                        if (!besideFilters) resultCount()
+                        if (inline) filters(Modifier.width((options.size * 88).dp * scale))
+                    }
                 }
                 if (besideFilters) Row(Modifier.fillMaxWidth().padding(bottom = 4.dp),
                     verticalAlignment = Alignment.CenterVertically) {
                     filters(Modifier.weight(1f))
                     Box(Modifier.width(72.dp * scale), contentAlignment = Alignment.CenterEnd) { resultCount() }
-                } else if (!inline) filters(Modifier.fillMaxWidth().padding(bottom = 4.dp))
+                } else if (!inline && !historyMenu) filters(Modifier.fillMaxWidth().padding(bottom = 4.dp))
             }
         }
     }

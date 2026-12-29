@@ -657,7 +657,7 @@ internal class ScopedBrowseController(private val repository: UnifiedMangaReposi
         typingDelay = submit
         requestJob = scope.launch {
             try {
-                if (submit != null) withTimeoutOrNull(320L) { submit.await() }
+                if (submit != null) withTimeoutOrNull(120L) { submit.await() }
                 if (expected != generation || !active || owner != scopeKey()) return@launch
                 typingDelay = null
                 supervisorScope {

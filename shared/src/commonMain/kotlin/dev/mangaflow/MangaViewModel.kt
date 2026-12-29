@@ -1057,7 +1057,7 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
             if (submit != null) {
                 // Disk hydration and the typing window overlap. Never add a second full
                 // wait after a slow cache read, and Enter still releases the wait early.
-                val left = 320L - (monotonicTimeMillis() - typingStarted).coerceAtLeast(0L)
+                val left = 120L - (monotonicTimeMillis() - typingStarted).coerceAtLeast(0L)
                 if (left > 0L) withTimeoutOrNull(left) { submit.await() }
             }
             if (requestId != browseRequestId) return@launch
@@ -2122,7 +2122,9 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
         }
         // Navigation starts before a potentially large multi-source projection is built.
         _detail.value = DetailState(initialManga, detail = previous?.detail,
-            reviews = previous?.reviews.orEmpty(), loading = true, rankedSourceWork = rankedFrom, agendaTarget = agendaTarget)
+            // Retain visible comments only. A new visit owns its own provider pagination.
+            reviews = previous?.reviews.orEmpty().map { it.copy(nextPage = null, loadingMore = false) },
+            loading = true, rankedSourceWork = rankedFrom, agendaTarget = agendaTarget)
         detailJob = viewModelScope.launch {
             fun checkRankedIdentity(candidate: Manga) {
                 if (rankedFrom != null && !siteRankingsRepository.sameSourceResult(rankedFrom, manga, candidate))
@@ -2288,6 +2290,21 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
         }
     }
 
+    private suspend fun copyDiscussionWork(manga: Manga): Manga? {
+        if (manga.sourceId == "copy") return manga
+        return withContext(Dispatchers.Default) {
+            repository.confirmedLinkedWorks(manga).firstOrNull { it.sourceId == "copy" }
+        }
+    }
+
+    private suspend fun copyCommentOwner(manga: Manga, source: ReviewSource): Manga {
+        val owner = copyDiscussionWork(manga)
+        if (owner == null || !source.url.endsWith("/comic/${owner.id}") ||
+            (owner.sourceUuid.isNotBlank() && !owner.sourceUuid.equals(source.subjectId, ignoreCase = true)))
+            throw SourceException("拷贝关联已更改，请重新读取评论。")
+        return owner
+    }
+
     private fun loadReviews(manga: Manga, requestId: Long) {
         if (isAdultSource(manga.sourceId)) {
             _detail.update { current ->
@@ -2300,19 +2317,21 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
             try {
                 coroutineScope {
                     launch {
-                        val copyWork = if (manga.sourceId == "copy") manga else
-                            unifiedChapters.linkedSources(manga.id).firstOrNull { it.manga.sourceId == "copy" }?.manga
-                        if (copyWork == null) return@launch
-                        val source = try { community.overview(copyWork) }
+                        val source = try {
+                            val copyWork = copyDiscussionWork(manga) ?: return@launch
+                            val loaded = community.overview(copyWork)
+                            if (manga.sourceId != "copy" && copyDiscussionWork(manga) != copyWork) return@launch
+                            loaded
+                        }
                         catch (cancel: CancellationException) { throw cancel }
                         catch (failure: Exception) { ReviewSource("copy", "拷贝", ReviewStatus.UNAVAILABLE,
                             manga.sourceUrl, popularity = manga.popularity,
                             message = failure.message ?: "评论暂时无法读取") }
-                        if ("copy" !in reviewOverrides) publishReview(manga.id, requestId, source)
+                        publishReview(manga.id, requestId, source, initial = true)
                     }
                     launch {
                         try { reviews.lookup(manga) {
-                            if (it.id !in reviewOverrides) publishReview(manga.id, requestId, it)
+                            publishReview(manga.id, requestId, it, initial = true)
                         } }
                         catch (cancel: CancellationException) { throw cancel }
                         catch (_: Exception) {
@@ -2322,7 +2341,7 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                                 if (id !in reviewOverrides && _detail.value?.reviews?.none { it.id == id } == true)
                                     publishReview(manga.id, requestId, ReviewSource(id, name, ReviewStatus.UNAVAILABLE,
                                         provider.homeUrl,
-                                        message = "$name 暂时无法读取", hasWorkReviews = provider.hasWorkReviews))
+                                        message = "$name 暂时无法读取", hasWorkReviews = provider.hasWorkReviews), initial = true)
                             }
                         }
                     }
@@ -2340,13 +2359,17 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
         }
     }
 
-    private fun publishReview(mangaId: String, requestId: Long, source: ReviewSource) {
+    private fun publishReview(mangaId: String, requestId: Long, source: ReviewSource,
+        initial: Boolean = false, pageOnly: Boolean = false) {
         _detail.update { current ->
-            if (current?.manga?.id != mangaId || requestId != detailRequestId) current
+            if (current?.manga?.id != mangaId || requestId != detailRequestId ||
+                initial && source.id in reviewOverrides) current
             else current.copy(reviews = (current.reviews.filterNot { it.id == source.id } +
                 if (source.id == "copy") source.copy(popularity = current.manga.totalHeat() ?: source.popularity) else source)
                 .sortedBy { ReviewProviders.order(it.id) })
         }
+        // Paging changes neither ratings nor associations; avoid rescanning every source on every page.
+        if (pageOnly || source.loadingMore || initial && source.id in reviewOverrides) return
         recordDetailMetrics(mangaId, requestId)
         if (source.status == ReviewStatus.READY) {
             _detail.value?.takeIf { it.manga.id == mangaId && requestId == detailRequestId &&
@@ -2370,18 +2393,22 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
         publishReview(state.manga.id, requestId, source.copy(loadingMore = true, reviewsError = null))
         reviewPageJobs[sourceId] = viewModelScope.launch {
             try {
-                val result = if (sourceId == "copy") community.comments(state.manga, source, page)
-                    else reviews.loadMore(state.manga, source, page)
+                val result = if (sourceId == "copy") {
+                    val owner = copyCommentOwner(state.manga, source)
+                    val comments = community.comments(owner, source, page)
+                    if (owner != copyCommentOwner(state.manga, source)) return@launch
+                    comments
+                } else reviews.loadMore(state.manga, source, page)
                 if (sourceId != "copy" && association != reviews.identityKey(state.manga)) return@launch
                 publishReview(state.manga.id, requestId, source.copy(
                     reviews = (source.reviews + result.items).distinctBy(MangaReview::id),
                     reviewCount = result.total ?: source.reviewCount, nextPage = result.nextPage,
-                    loadingMore = false, reviewsError = result.error))
+                    loadingMore = false, reviewsError = result.error), pageOnly = true)
             } catch (cancel: CancellationException) { throw cancel }
             catch (failure: Exception) {
                 if (sourceId != "copy" && association != reviews.identityKey(state.manga)) return@launch
                 publishReview(state.manga.id, requestId, source.copy(loadingMore = false,
-                    reviewsError = failure.message ?: "评论加载失败，请重试"))
+                    reviewsError = failure.message ?: "评论加载失败，请重试"), pageOnly = true)
             } finally {
                 finishReviewRequest(state.manga.id, requestId, sourceId, coroutineContext[Job])
             }
@@ -2426,7 +2453,12 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
         reviewPageJobs[sourceId] = viewModelScope.launch {
             try {
                 val result = when {
-                    sourceId == "copy" -> community.overview(state.manga, forceRefresh = true)
+                    sourceId == "copy" -> {
+                        val owner = copyDiscussionWork(state.manga) ?: throw SourceException("拷贝关联已更改，请重新打开作品。")
+                        val refreshed = community.overview(owner, forceRefresh = true)
+                        if (owner != copyDiscussionWork(state.manga)) return@launch
+                        refreshed
+                    }
                     relink -> reviews.relink(state.manga, sourceId)
                     subjectId != null -> reviews.choose(state.manga, sourceId, subjectId)
                     source.hasWorkReviews && source.subjectId.isNotBlank() && source.status == ReviewStatus.READY -> {
@@ -2483,9 +2515,22 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
     }
 
     suspend fun reviewReplies(source: ReviewSource, review: MangaReview, page: Int): ReviewPage {
+        val requestId = detailRequestId
         val manga = _detail.value?.manga ?: return ReviewPage(emptyList())
-        return if (source.id == "copy") community.replies(manga, source, review, page)
-            else reviews.replies(manga, source, review, page)
+        fun ownsThread() = requestId == detailRequestId && _detail.value?.let { state ->
+            state.manga.id == manga.id && state.reviews.any {
+                it.id == source.id && it.subjectId == source.subjectId && it.externalIds == source.externalIds
+            }
+        } == true
+        if (!ownsThread()) throw CancellationException("评论来源已变化")
+        val result = if (source.id == "copy") {
+            val owner = copyCommentOwner(manga, source)
+            val replies = community.replies(owner, source, review, page)
+            if (owner != copyCommentOwner(manga, source)) throw CancellationException("评论关联已变化")
+            replies
+        } else reviews.replies(manga, source, review, page)
+        if (!ownsThread()) throw CancellationException("评论来源已变化")
+        return result
     }
 
     private fun findSourceChapter(chapters: List<Chapter>, id: String): Chapter? =

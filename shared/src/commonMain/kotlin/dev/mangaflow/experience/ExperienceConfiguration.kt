@@ -25,7 +25,7 @@ data class ExperienceOverrides(
     val prefetchRequests: Int? = null,
     val prefetchMiB: Int? = null,
     val crossChapter: Boolean = true,
-    val allowMeteredPrefetch: Boolean = false,
+    val allowMeteredPrefetch: Boolean = true,
     val readerRequests: Int? = null,
     val resolveRequests: Int? = null,
     val decodeRequests: Int? = null,

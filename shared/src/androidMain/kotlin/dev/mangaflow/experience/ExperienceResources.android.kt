@@ -21,6 +21,7 @@ import android.view.Display
 import dev.mangaflow.net.DownloadRouteSnapshot
 import coil3.network.okhttp.asNetworkClient
 import dev.mangaflow.net.applyDownloadRoute
+import dev.mangaflow.net.interactiveDispatcher
 import okhttp3.OkHttpClient
 import java.util.concurrent.TimeUnit
 import java.io.File
@@ -187,7 +188,7 @@ internal actual fun observeExperienceResources(context: PlatformContext, changed
 
 internal actual fun createExperienceNetworkClient(route: DownloadRouteSnapshot?, timeouts: ExperienceImageTimeouts): ExperienceNetworkTransport {
     val effective = timeouts.forCurrentPlatform()
-    val client = OkHttpClient.Builder().applyDownloadRoute(route)
+    val client = OkHttpClient.Builder().interactiveDispatcher().applyDownloadRoute(route)
         .connectTimeout(effective.connectMillis, TimeUnit.MILLISECONDS).readTimeout(effective.idleMillis, TimeUnit.MILLISECONDS)
         .callTimeout(effective.totalMillis, TimeUnit.MILLISECONDS).build()
     return ExperienceNetworkTransport(client.asNetworkClient()) {

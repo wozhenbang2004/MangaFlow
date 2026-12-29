@@ -73,6 +73,7 @@ import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.platform.copyText
 import dev.mangaflow.ui.DesktopContextMenuArea
 import dev.mangaflow.ui.DesktopMenuAction
+import dev.mangaflow.ui.CompactGlobalSearchRow
 import dev.mangaflow.ui.CompactSearchWorkLayout
 import dev.mangaflow.ui.CollectionTabs
 import dev.mangaflow.ui.MediaSearchDraft
@@ -599,23 +600,26 @@ internal fun AnimeSearchWorkRow(
     val interaction = remember(subject.id) { MutableInteractionSource() }
     val colors = MaterialTheme.colorScheme
     val muted = colors.onSurfaceVariant
+    val phone = catalogueResult && platformKind == PlatformKind.ANDROID
     val target = modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).catalogueRowFeedback(interaction)
         .motionPress(interaction, enabled = active, pressedScale = if (catalogueResult) 1f else .985f,
             releaseAccent = !catalogueResult)
         .combinedClickable(enabled = active, interactionSource = interaction, indication = null, role = Role.Button,
             onClickLabel = openLabel, onClick = onOpen, onLongClick = onLongClick,
             onLongClickLabel = longClickLabel.takeIf { onLongClick != null })
-        .padding(horizontal = 4.dp, vertical = 8.dp)
+        .padding(horizontal = 4.dp, vertical = if (phone) 4.dp else 8.dp)
     val identity: @Composable () -> Unit = {
         Text(searchMatchText(subject.title.ifBlank { subject.originalTitle }, matchedQuery, colors.primary), style = animeWorkTitleStyle(),
             maxLines = 2, overflow = TextOverflow.Ellipsis)
-        if (!original.isNullOrBlank()) Text(searchMatchText(original, matchedQuery, colors.primary),
+        val showOriginal = !original.isNullOrBlank() && (!phone || facts.isBlank() ||
+            matchedQuery.isNotBlank() && original.contains(matchedQuery, ignoreCase = true))
+        if (showOriginal && original != null) Text(searchMatchText(original, matchedQuery, colors.primary),
             style = MaterialTheme.typography.bodySmall, color = muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        if (facts.isNotBlank()) Text(facts, style = MaterialTheme.typography.labelSmall,
+        if (facts.isNotBlank() && !(phone && showOriginal)) Text(facts, style = MaterialTheme.typography.labelSmall,
             color = muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
     val details: @Composable () -> Unit = {
-        ratings?.invoke()
+        if (!phone || resumeLabel == null) ratings?.invoke()
         if (onResume != null && resumeLabel != null) {
             val play = remember(subject.id) { MutableInteractionSource() }
             Box(Modifier.heightIn(min = 48.dp).clickable(enabled = active, interactionSource = play,
@@ -661,7 +665,14 @@ internal fun AnimeSearchWorkRow(
             }
         }
     }
-    if (catalogueResult) {
+    if (phone) {
+        CompactGlobalSearchRow(target, cover = {
+            val slot = Modifier.size(54.dp, 81.dp)
+            if (posters == null) AnimePoster(subject, slot, loadArtwork = loadArtwork)
+            else AnimePoster(posters, subject.title.ifBlank { subject.originalTitle }, slot, loadArtwork = loadArtwork)
+        }, identity = identity, sources = versions, continuation = resumeLabel != null,
+            trailing = if (ratings != null || resumeLabel != null) details else null)
+    } else if (catalogueResult) {
         CompactSearchWorkLayout(target, cover = {
             val slot = if (LocalDensity.current.fontScale <= 1.4f) Modifier.size(72.dp, 108.dp) else Modifier.size(54.dp, 81.dp)
             if (posters == null) AnimePoster(subject, slot, loadArtwork = loadArtwork)

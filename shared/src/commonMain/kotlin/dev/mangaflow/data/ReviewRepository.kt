@@ -12,6 +12,7 @@ import dev.mangaflow.platform.storage.applicationContext
 import dev.mangaflow.platform.storage.getSharedPreferences
 import dev.mangaflow.platform.storage.cacheDir
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.async
@@ -45,7 +46,8 @@ class ReviewRepository(context: Context) {
         ShikimoriReviewProvider(providerHttp), TencentReviewProvider(providerHttp),
         BahamutReviewProvider(providerHttp), ManhuaguiReviewProvider(providerHttp), mangaBaka,
     )
-    private val providerSlots = Semaphore(3)
+    // Independent detail adapters can all run together. Keep each host's own pacing and cooldowns.
+    private val providerSlots = Semaphore(externalProviders.size)
     private val metricProviderSlots = ReviewProviders.metricIds.associateWith { Semaphore(2) }
     private val chapterProviders = ChapterReviewProviders(providerHttp)
     private val chapterIdentityCache = LinkedHashMap<String, ChapterIdentitySnapshot>()
@@ -62,58 +64,95 @@ class ReviewRepository(context: Context) {
         val savedBangumi = if (forceRefresh) null else cachedSource(key, "bangumi")
         val savedAniList = if (forceRefresh) null else cachedSource(key, "anilist")
         coroutineScope {
+            fun publish(source: ReviewSource) {
+                if (epoch == cacheGeneration && key == identityKey(manga)) onSource(source)
+            }
+
+            // Launch on the enclosing lookup scope, so identity resolution can proceed while
+            // that provider reads its comments. Only complete pages enter the comment cache.
+            fun primary(source: ReviewSource, cached: Boolean = false, names: List<String> = emptyList()): PrimaryReview {
+                if (cached || source.status != ReviewStatus.READY) {
+                    val result = if (cached) source else rememberSource(key, source, names, epoch)
+                    publish(result)
+                    return PrimaryReview(result)
+                }
+                return PrimaryReview(source, async {
+                    val complete = withFirstPage(source) {
+                        val id = requireSubjectId(source.subjectId)
+                        if (source.id == "bangumi") bangumiComments(id, 0) else aniListReviews(id, 0)
+                    }
+                    currentCoroutineContext().ensureActive()
+                    rememberSource(key, complete, names, epoch).also(::publish)
+                })
+            }
+
             val bgm = async {
-                (savedBangumi?.let { BangumiMatch(it.source, it.names) } ?: bangumi(manga)
-                    .let { match -> match.copy(source = rememberSource(key, match.source, match.names, epoch)) })
-                    .also { if (epoch == cacheGeneration && key == identityKey(manga)) onSource(it.source) }
+                val match = savedBangumi?.let { BangumiMatch(it.source, it.names) }
+                    ?: bangumi(manga, includeComments = false)
+                primary(match.source, savedBangumi != null, match.names)
             }
             val ani = async {
-                (savedAniList?.source ?: rememberSource(key, aniList(manga, listOf(manga.title)), epoch = epoch))
-                    .also { if (epoch == cacheGeneration && key == identityKey(manga)) onSource(it) }
+                primary(savedAniList?.source ?: aniList(manga, listOf(manga.title), includeComments = false),
+                    savedAniList != null)
             }
+            // A fresh exact cache entry or explicit user association needs no cross-site mapping.
+            val providers = externalProviders.filterNot { it.id == mangaBaka.id }
+            val early = providers.mapNotNull { provider ->
+                val cached = if (forceRefresh) null else cachedSource(key, provider.id)
+                if (cached == null && savedId(manga, provider.id).isBlank()) return@mapNotNull null
+                provider.id to async {
+                    val source = cached?.source ?: providerSlots.withPermit {
+                        externalLookup(manga, provider, emptyList(), emptyMap())
+                            .let { rememberSource(key, it, epoch = epoch) }
+                    }
+                    currentCoroutineContext().ensureActive()
+                    source.also(::publish)
+                }
+            }.toMap()
             val bangumi = bgm.await()
             var anilist = ani.await()
+            val names = bangumi.metadata.aliases
             // Only a confirmed manga may supply aliases for a second, bounded search.
-            if (savedAniList == null && anilist.status == ReviewStatus.NO_MATCH && bangumi.source.status == ReviewStatus.READY &&
-                bangumi.names.any { normalize(it) != normalize(manga.title) }) {
-                anilist = rememberSource(key, aniList(manga, bangumi.names + manga.title), epoch = epoch)
-                    .also { if (epoch == cacheGeneration && key == identityKey(manga)) onSource(it) }
+            if (savedAniList == null && anilist.metadata.status == ReviewStatus.NO_MATCH &&
+                bangumi.metadata.status == ReviewStatus.READY && names.any { normalize(it) != normalize(manga.title) }) {
+                anilist = primary(aniList(manga, names + manga.title, includeComments = false))
             }
-            val primary = listOf(bangumi.source, anilist)
+            val identities = listOf(bangumi.metadata, anilist.metadata)
             val savedMapping = if (forceRefresh) null else cachedSource(key, mangaBaka.id)
             var mapping = savedMapping?.source ?: providerSlots.withPermit {
-                externalLookup(manga, mangaBaka, confirmedAliases(manga, primary), confirmedIds(primary),
+                externalLookup(manga, mangaBaka, confirmedAliases(manga, identities), confirmedIds(identities),
                     includeComments = false).let { rememberSource(key, it, epoch = epoch) }
             }
             currentCoroutineContext().ensureActive()
-            if (epoch == cacheGeneration && key == identityKey(manga)) onSource(mapping)
+            publish(mapping)
             // Mapping contributes identities and titles only; every score/comment still comes
             // from its original provider, which checks the linked manga again.
-            val mappedIds = confirmedIds(primary + mapping)
+            val mappedIds = confirmedIds(identities + mapping)
             val mappedAniList = mappedIds["anilist"].orEmpty()
-            if (anilist.status == ReviewStatus.NO_MATCH && mappedAniList.isNotBlank()) {
-                anilist = rememberSource(key, aniList(manga, confirmedAliases(manga, primary + mapping),
-                    knownIds = mappedIds), epoch = epoch)
-                    .also { if (epoch == cacheGeneration && key == identityKey(manga)) onSource(it) }
-                if (anilist.status == ReviewStatus.NO_MATCH && hasConflictingLinks(anilist, mappedIds)) {
+            if (anilist.metadata.status == ReviewStatus.NO_MATCH && mappedAniList.isNotBlank()) {
+                anilist = primary(aniList(manga, confirmedAliases(manga, identities + mapping),
+                    includeComments = false, knownIds = mappedIds))
+                if (anilist.metadata.status == ReviewStatus.NO_MATCH && hasConflictingLinks(anilist.metadata, mappedIds)) {
                     mapping = rememberSource(key, conflictingLinkChoice(mapping), epoch = epoch)
-                    if (epoch == cacheGeneration && key == identityKey(manga)) onSource(mapping)
+                    publish(mapping)
                 }
             }
-            val confirmed = listOf(bangumi.source, anilist, mapping)
+            val confirmed = listOf(bangumi.metadata, anilist.metadata, mapping)
             val aliases = confirmedAliases(manga, confirmed)
             val ids = confirmedIds(confirmed)
-            val expanded = externalProviders.filterNot { it.id == mangaBaka.id }.map { provider -> async {
-                val cached = if (forceRefresh) null else cachedSource(key, provider.id)
-                val source = cached?.source ?: providerSlots.withPermit {
+            val expanded = providers.map { provider -> early[provider.id] ?: async {
+                val source = providerSlots.withPermit {
                     externalLookup(manga, provider, aliases, ids).let { rememberSource(key, it, epoch = epoch) }
                 }
                 currentCoroutineContext().ensureActive()
-                if (epoch == cacheGeneration && key == identityKey(manga)) onSource(source)
-                source
+                source.also(::publish)
             } }.map { it.await() }
-            confirmed + expanded
+            listOf(bangumi.complete(), anilist.complete(), mapping) + expanded
         }
+    }
+
+    private class PrimaryReview(val metadata: ReviewSource, private val comments: Deferred<ReviewSource>? = null) {
+        suspend fun complete(): ReviewSource = comments?.await() ?: metadata
     }
 
     /** Only identity and native metrics are fetched; card badges never load comment pages. */

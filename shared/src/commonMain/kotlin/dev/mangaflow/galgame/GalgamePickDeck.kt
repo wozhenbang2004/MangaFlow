@@ -41,7 +41,7 @@ internal fun GalShelfJacket(game: GalGame, modifier: Modifier, wide: Boolean = f
         GalCoverState(GalCoverImages(game.cover, game.artwork), wide = wide)
     }
     Box(modifier.clip(RoundedCornerShape(if (miniature) 6.dp else 12.dp))) {
-        GalCoverPicture(art, game.title, Modifier.fillMaxSize(), miniature = miniature, cacheOnly = true)
+        GalCoverPicture(art, Modifier.fillMaxSize(), cacheOnly = true)
     }
 }
 

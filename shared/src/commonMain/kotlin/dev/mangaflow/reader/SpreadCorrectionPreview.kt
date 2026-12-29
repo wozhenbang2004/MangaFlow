@@ -28,7 +28,6 @@ import dev.mangaflow.data.Page
 import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.imagePlatformContext
 import dev.mangaflow.ui.motion.motionPress
-import kotlinx.coroutines.delay
 import dev.mangaflow.storage.ReaderPreferences
 import dev.mangaflow.storage.ReadingMode
 import dev.mangaflow.ui.motion.MotionButton
@@ -104,10 +103,8 @@ private fun CorrectionArtwork(
     val required = remember(before, after) { (before.first..before.last).toSet() + (after.first..after.last) }
     val context = LocalMangaContext.current
     val blocked = required.any { it in replaced }
-    val artwork = key(tracker, context, required, blocked) {
-        var settled by remember { mutableStateOf(false) }
-        if (!blocked) LaunchedEffect(Unit) { delay(125L); settled = true }
-        if (!settled) null else remember {
+    val artwork = remember(tracker, context, required, blocked) {
+        if (blocked) null else {
             val platform = imagePlatformContext(context)
             val cache = SingletonImageLoader.get(platform).memoryCache ?: return@remember null
             val painters = mutableMapOf<Int, Painter>()
@@ -142,11 +139,8 @@ private fun CorrectionFrame(
                     val painter = artwork?.get(index)
                     if (painter == null) Box(Modifier.weight(1f).fillMaxHeight().padding(horizontal = 1.dp)
                         .clip(RoundedCornerShape(5.dp))
-                        .background(if (page == index) colors.primaryContainer else colors.surface),
-                        contentAlignment = Alignment.Center) {
-                        Text((index + 1).toString(), style = MaterialTheme.typography.titleLarge,
-                            color = if (page == index) colors.onPrimaryContainer else colors.onSurfaceVariant)
-                    } else {
+                        .background(if (page == index) colors.primaryContainer else colors.surface))
+                    else {
                         val align = when {
                             spread.second == null -> Alignment.Center
                             index == spread.first -> Alignment.CenterEnd

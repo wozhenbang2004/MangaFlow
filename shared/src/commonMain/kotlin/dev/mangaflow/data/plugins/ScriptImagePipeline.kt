@@ -245,7 +245,7 @@ internal suspend fun resolveScriptPage(
             val call: suspend () -> String = { store.runtime.call(bundle, "resolveImage", JSONArray()
                 .put(original.sourceImageToken).put(ref.mangaId).put(ref.chapterId).put(retryFailure)) }
             val resolve: suspend () -> String = { ExperiencePolicyStore.get(context).withResolveAdmission(promoted,
-                { work?.admission(PrefetchStage.RESOLVING, it) }) {
+                { work?.admission(PrefetchStage.RESOLVING, it) }, adjacent = work?.adjacent == true) {
                 withImageSession(context, ref.sourceId, epoch) {
                     if (selectedRoute == null || transport?.route == selectedRoute) call() else {
                         val client = NetworkClient(route = selectedRoute)
@@ -466,7 +466,8 @@ internal suspend fun materializeScriptPage(
                             }
                             val remaining = minOf(streamCap, prefetchBudget?.remaining ?: Long.MAX_VALUE)
                             policy.withPrefetchAdmission(ref.sourceId,
-                                minOf(policy.estimatedPageBytes(page.url), remaining.coerceAtLeast(0L)), promoted, waiting) { fetch() }
+                                minOf(policy.estimatedPageBytes(page.url), remaining.coerceAtLeast(0L)), promoted, waiting,
+                                adjacent = work?.adjacent == true) { fetch() }
                         } catch (_: PrefetchPromoted) {
                             policy.withImageAdmission(reader = true, source = ref.sourceId, onWaiting = waiting) { fetch() }
                         }
