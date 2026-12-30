@@ -238,48 +238,48 @@ internal fun AnimeCoverImage(
         } else key(cover, revision) {
             if (revision == 0 && AwaitAnimeCoverWarmup(cover)) {
                 CachedAnimeCover(choices, Modifier.matchParentSize(), contentScale)
-                return@key
-            }
-            val context = LocalMangaContext.current
-            val crossfade = fade && LocalMotionEnabled.current && !LocalGlassAccessibilitySettings.current.run {
-                reduceTransparency || increaseContrast
-            }
-            val request = remember(context, session, cover, revision, crossfade) {
-                val cached = if (session.cacheRevision == 0) animeCoverMemoryKey(cover) else null
-                ImageRequest.Builder(imagePlatformContext(context)).animePosterRequest(cover, session.cacheRevision)
-                    .placeholderMemoryCacheKey(cached)
-                    .crossfade(if (crossfade) MangaMotion.Content else 0).build()
-            }
-            var displayed by remember(session) { mutableStateOf<Painter?>(null) }
-            AsyncImage(request, null, Modifier.fillMaxSize(), contentScale = contentScale,
-                transform = { state ->
-                    when (state) {
-                        is AsyncImagePainter.State.Loading -> displayed?.let { state.copy(painter = it) } ?: state
-                        is AsyncImagePainter.State.Error -> displayed?.let { state.copy(painter = it) } ?: state
-                        is AsyncImagePainter.State.Success -> {
-                            val image = state.result.image
-                            val previous = displayed
-                            if (previous != null && !mediaCoverUsable(image.width, image.height))
-                                state.copy(painter = previous) else state
+            } else {
+                val context = LocalMangaContext.current
+                val crossfade = fade && LocalMotionEnabled.current && !LocalGlassAccessibilitySettings.current.run {
+                    reduceTransparency || increaseContrast
+                }
+                val request = remember(context, session, cover, revision, crossfade) {
+                    val cached = if (session.cacheRevision == 0) animeCoverMemoryKey(cover) else null
+                    ImageRequest.Builder(imagePlatformContext(context)).animePosterRequest(cover, session.cacheRevision)
+                        .placeholderMemoryCacheKey(cached)
+                        .crossfade(if (crossfade) MangaMotion.Content else 0).build()
+                }
+                var displayed by remember(session) { mutableStateOf<Painter?>(null) }
+                AsyncImage(request, null, Modifier.fillMaxSize(), contentScale = contentScale,
+                    transform = { state ->
+                        when (state) {
+                            is AsyncImagePainter.State.Loading -> displayed?.let { state.copy(painter = it) } ?: state
+                            is AsyncImagePainter.State.Error -> displayed?.let { state.copy(painter = it) } ?: state
+                            is AsyncImagePainter.State.Success -> {
+                                val image = state.result.image
+                                val previous = displayed
+                                if (previous != null && !mediaCoverUsable(image.width, image.height))
+                                    state.copy(painter = previous) else state
+                            }
+                            else -> state
                         }
-                        else -> state
-                    }
-                }, onState = { state ->
-                    if (owner === liveOwner && revision == session.revision) when (state) {
-                        is AsyncImagePainter.State.Success -> {
-                            val image = state.result.image
-                            if (mediaCoverUsable(image.width, image.height)) {
-                                displayed = state.painter
-                                session.accept(cover, revision)
-                                rememberAnimeCoverHit(cover, state.result.memoryCacheKey)
-                            } else if (displayed == null) session.reject(cover, revision)
+                    }, onState = { state ->
+                        if (owner === liveOwner && revision == session.revision) when (state) {
+                            is AsyncImagePainter.State.Success -> {
+                                val image = state.result.image
+                                if (mediaCoverUsable(image.width, image.height)) {
+                                    displayed = state.painter
+                                    session.accept(cover, revision)
+                                    rememberAnimeCoverHit(cover, state.result.memoryCacheKey)
+                                } else if (displayed == null) session.reject(cover, revision)
+                            }
+                            is AsyncImagePainter.State.Error -> if (displayed == null)
+                                session.reject(cover, revision, state.result.throwable)
+                            is AsyncImagePainter.State.Loading -> if (state.painter != null) displayed = state.painter
+                            else -> Unit
                         }
-                        is AsyncImagePainter.State.Error -> if (displayed == null)
-                            session.reject(cover, revision, state.result.throwable)
-                        is AsyncImagePainter.State.Loading -> if (state.painter != null) displayed = state.painter
-                        else -> Unit
-                    }
-                })
+                    })
+            }
         }
     }
 }
