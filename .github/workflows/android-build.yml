@@ -51,6 +51,17 @@ jobs:
           persist-credentials: false
       - name: Install pinned Rust toolchain
         run: rustup toolchain install 1.88.0 --profile minimal --target aarch64-linux-android --target armv7-linux-androideabi --target i686-linux-android --target x86_64-linux-android
+      - name: Set Android compiler memory budget
+        shell: bash
+        run: |
+          # Compose IR codegen for the full shared module exceeded the previous 3 GiB
+          # compiler heap. Use a single Gradle/compiler JVM, while leaving at least
+          # 30% of measured runner RAM for the OS and native packaging tools.
+          ram_mb=$(awk '/^MemTotal:/ {print int($2 / 1024)}' /proc/meminfo)
+          heap_mb=$((ram_mb * 70 / 100))
+          if (( heap_mb > 10240 )); then heap_mb=10240; fi
+          echo "CI_GRADLE_HEAP_MB=$heap_mb" >> "$GITHUB_ENV"
+          echo "Runner RAM ${ram_mb} MiB; Android compiler heap ${heap_mb} MiB"
       - name: Android Lint (release)
         id: lint
         if: github.event_name == 'workflow_dispatch' && inputs.full_lint == true
@@ -58,7 +69,7 @@ jobs:
         run: |
           set -euo pipefail
           chmod +x gradlew
-          ./gradlew --no-daemon --console=plain --max-workers=2 :app:lintRelease
+          ./gradlew --no-daemon --console=plain --max-workers=1 "-Dorg.gradle.jvmargs=-Xmx${CI_GRADLE_HEAP_MB}m -Dfile.encoding=UTF-8" -Pkotlin.compiler.execution.strategy=in-process :app:lintRelease
           python3 - <<'PY'
           from pathlib import Path
           for suffix in ("html", "xml"):
@@ -79,7 +90,7 @@ jobs:
           retention-days: 14
 
       - name: Compile and package
-        run: ./gradlew --no-daemon --console=plain --max-workers=2 :app:assembleDebug :app:assembleRelease :app:stageInferenceAars
+        run: ./gradlew --no-daemon --console=plain --max-workers=1 "-Dorg.gradle.jvmargs=-Xmx${CI_GRADLE_HEAP_MB}m -Dfile.encoding=UTF-8" -Pkotlin.compiler.execution.strategy=in-process :app:assembleDebug :app:assembleRelease :app:stageInferenceAars
       - name: Build optional Steam component
         run: python3 scripts/build_steam.py --platform android
       - name: Build optional Vulkan enhancement component
