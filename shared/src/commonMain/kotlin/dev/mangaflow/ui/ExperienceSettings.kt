@@ -491,6 +491,7 @@ private fun ExperienceOverview(preview: ExperienceBudget, applied: ExperienceBud
         if (experienceParallelCustom(custom)) add("并行")
         if (experienceSourceCustom(custom)) add("多源")
         if (experienceDownloadCustom(custom)) add("后台")
+        if (runtimeModified(custom.runtime, ExperienceRuntimeGroup.DISCOVERY)) add("发现与榜单")
         if (experienceCacheCustom(custom)) add("缓存")
         if (experienceDeviceCustom(custom)) add("设备保护")
     } }
@@ -534,7 +535,7 @@ private fun ExperienceOverview(preview: ExperienceBudget, applied: ExperienceBud
             SettingsLinkRow("多源补页", if (applied.standbySources > 0) "可预热 ${applied.standbySources} 个备用源"
                 else if (applied.sourceRecovery == SourceRecoveryMode.OFF) "按需切源" else "备用预热暂缓",
                 Icons.Outlined.Layers, enabled = enabled) { onCategory("sources") }
-            SettingsLinkRow("后台任务", when {
+            SettingsLinkRow("网络与后台任务", when {
                 applied.downloadsYieldingToReader -> "正在为当前页让行"
                 !saved.allowBackgroundDownloads -> "退到后台暂停下载"
                 saved.yieldToReading -> "后台继续下载 · 阅读优先"
@@ -717,14 +718,14 @@ private fun ExperienceCategoryNavigation(selectedCategory: String, custom: Exper
         Triple("anime-enhancement", "番剧增强", Icons.Outlined.SlowMotionVideo),
         Triple("parallel", "并行", Icons.Outlined.AccountTree),
         Triple("sources", "多源", Icons.Outlined.Layers),
-        Triple("downloads", "后台", Icons.Outlined.Download),
+        Triple("downloads", "网络", Icons.Outlined.Download),
         Triple("cache", "缓存", Icons.Outlined.Storage),
         Triple("resources", "设备", Icons.Outlined.Shield))
     fun modified(id: String) = when (id) {
         "reading" -> experienceReadingCustom(custom)
         "parallel" -> experienceParallelCustom(custom)
         "sources" -> experienceSourceCustom(custom)
-        "downloads" -> experienceDownloadCustom(custom)
+        "downloads" -> experienceDownloadCustom(custom) || runtimeModified(custom.runtime, ExperienceRuntimeGroup.DISCOVERY)
         "resources" -> experienceDeviceCustom(custom)
         "manga-enhancement", "anime-enhancement", "playback" -> false
         else -> experienceCacheCustom(custom)
@@ -1102,8 +1103,20 @@ private fun ExperienceSettings(active: Boolean, expanded: String,
             }
         }
 
-        if (expanded == "downloads") ExperienceCategorySection("后台", Icons.Outlined.Download,
-            modified = experienceDownloadCustom(custom)) {
+        if (expanded == "downloads") ExperienceCategorySection("网络与后台", Icons.Outlined.Download,
+            modified = experienceDownloadCustom(custom) || runtimeModified(custom.runtime, ExperienceRuntimeGroup.DISCOVERY)) {
+            val discoveryCustom = runtimeModified(custom.runtime, ExperienceRuntimeGroup.DISCOVERY)
+            SettingsDisclosure("发现与榜单", if (discoveryCustom) "自定义请求策略" else "默认请求策略",
+                Icons.Outlined.NetworkCheck, expanded = detail == "discovery-network", compact = true,
+                onToggle = { toggleDetail("discovery-network") }) {
+                ExperienceHint("漫画、番剧、轻小说与游戏的元数据等待和并发独立配置。图片与数据缓存保留在缓存设置；现有来源权限、服务器冷却、失败旧数据及分页规则不变。")
+                ExperienceRuntimeSettings(ExperienceRuntimeGroup.DISCOVERY, custom, budget, appliedBudget, usage, store,
+                    editor, active && expanded == "downloads" && detail == "discovery-network", ::change)
+                if (discoveryCustom) MotionTextButton(onClick = {
+                    closeEditor()
+                    change(custom.copy(runtime = resetExperienceRuntime(custom.runtime, ExperienceRuntimeGroup.DISCOVERY)))
+                }, enabled = active && detail == "discovery-network") { Text("恢复发现与榜单默认值") }
+            }
             SettingsToggle("阅读时下载让路", custom.yieldToReading, Icons.Outlined.AutoStories) { change(custom.copy(yieldToReading = it)) }
             ExperienceHint(when {
                 !custom.yieldToReading -> "阅读与下载同时进行。"
@@ -1361,6 +1374,11 @@ private fun ExperienceRuntimeSettings(group: ExperienceRuntimeGroup, custom: Exp
                 ExperienceRuntimeField.PREDICTION -> "自动窗口"
                 ExperienceRuntimeField.PREFETCH_RETRIES -> "失败后重试"
                 ExperienceRuntimeField.PREVIEW_WIDTH -> "预览尺寸"
+                ExperienceRuntimeField.ANIME_DISCOVERY_READ -> "番剧与榜单"
+                ExperienceRuntimeField.MANGA_LIST_READ -> "漫画"
+                ExperienceRuntimeField.DOUBAN_SEARCH_READ -> "豆瓣"
+                ExperienceRuntimeField.GAL_CATALOG_READ -> "游戏发现与榜单"
+                ExperienceRuntimeField.NOVEL_FEED_READ -> "轻小说"
                 else -> null
             }
             if (section != null) Text(section, Modifier.padding(top = 12.dp, bottom = 2.dp),
@@ -1372,7 +1390,7 @@ private fun ExperienceRuntimeSettings(group: ExperienceRuntimeGroup, custom: Exp
             }
             val default = field.effectiveValue(automaticBudget, usage)
             val shortcut = field.semanticMaximum ?: when (field.unit) {
-                "px" -> 2048; "MiB" -> 1024; "Mpx" -> 64; "秒" -> 120; "页" -> 24; else -> 16
+                "px" -> 2048; "MiB" -> 1024; "Mpx" -> 64; "秒" -> 120; "毫秒" -> 60_000; "分钟" -> 60; "页" -> 24; else -> 16
             }
             ExperienceLiveNumber(field.label, field.value(custom.runtime), default,
                 field.minimum..maxOf(field.minimum, shortcut), field.unit, editor, active && supported,

@@ -34,6 +34,8 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import dev.mangaflow.experience.ExperiencePolicyStore
+import dev.mangaflow.experience.DiscoveryRequestGate
 import kotlinx.coroutines.withTimeoutOrNull
 
 const val DOUBAN_PROVIDER = "anime-douban"
@@ -49,7 +51,9 @@ internal class ExpiredAnimeSearchPage : AnimeSourceException(
 )
 
 /** A Douban subject owns one main view; playable sources are matched by the existing source layer. */
-class DoubanAnimeRepository(context: PlatformContext) {
+class DoubanAnimeRepository(private val context: PlatformContext) {
+    private var discoveryGate = DiscoveryRequestGate()
+    internal constructor(context: PlatformContext, gate: DiscoveryRequestGate) : this(context) { discoveryGate = gate }
     init { DownloadRoutingStore.get(context) }
     private val cache = AnimeMetadataCache.get(context)
     private val cursorMutex = Mutex()
@@ -78,6 +82,7 @@ class DoubanAnimeRepository(context: PlatformContext) {
         onPreview: (suspend (AnimeMetadataPage) -> Unit)?,
         onVerified: (suspend (position: Int, subject: AnimeSubject) -> Unit)?): AnimeMetadataPage =
         withContext(Dispatchers.Default) {
+            val runtime = ExperiencePolicyStore.get(context).state.value.runtime
             val startedAt = monotonicTimeMillis()
             val keyword = validateSearch(query, page)
             val requestedRoute = route()
@@ -95,16 +100,16 @@ class DoubanAnimeRepository(context: PlatformContext) {
                     if (it.value.items.isNotEmpty()) onPreview?.invoke(it.value)
                 }
             val response = read(requestUrl, AnimeSourceStage.SEARCH, requestedRoute,
-                referer = "https://www.douban.com/", timeoutMillis = 8_000L)
+                referer = "https://www.douban.com/", timeoutMillis = runtime.doubanSearchReadSeconds.toLong() * 1_000L)
             checkScope(requestedRoute, generation)
             val document = DoubanAnimeParser.search(response.text, response.url, keyword)
-            val permits = Semaphore(2)
+            val permits = Semaphore(runtime.doubanDetailParallelism)
             val resultMutex = Mutex()
             val completed = MutableList<Result<AnimeSubject?>?>(document.candidates.size) { null }
             var stopped: AnimeSourceException? = null
             var retryAt: Long? = null
             // Return verified rows even if another detail stalls; unknown genres never become non-animation.
-            withTimeoutOrNull((18_000L - (monotonicTimeMillis() - startedAt)).coerceAtLeast(1L)) {
+            withTimeoutOrNull((runtime.doubanSearchBudgetSeconds.toLong() * 1_000L - (monotonicTimeMillis() - startedAt)).coerceAtLeast(1L)) {
                 coroutineScope {
                     document.candidates.mapIndexed { index, candidate -> async {
                         val result = permits.withPermit {
@@ -233,7 +238,12 @@ class DoubanAnimeRepository(context: PlatformContext) {
             .addQueryParameter("refresh", "0").addQueryParameter("start", ((page - 1L) * DOUBAN_BROWSE_PAGE_SIZE).toString())
             .addQueryParameter("count", DOUBAN_BROWSE_PAGE_SIZE.toString()).addQueryParameter("tags", tags.joinToString(","))
             .addQueryParameter("sort", sort).build()
-        val response = read(url, AnimeSourceStage.METADATA, requestedRoute, referer = "https://movie.douban.com/explore", catalogue = true)
+        val runtime = ExperiencePolicyStore.get(context).state.value.runtime
+        val response = discoveryGate.read(runtime.animeDiscoveryParallelism) {
+            checkScope(requestedRoute, generation, catalogue = true)
+            read(url, AnimeSourceStage.METADATA, requestedRoute, referer = "https://movie.douban.com/explore",
+                timeoutMillis = runtime.doubanDetailReadSeconds.toLong() * 1_000L, catalogue = true)
+        }
         checkScope(requestedRoute, generation, catalogue = true)
         if (response.code == 200 && response.text.isBlank()) throw IncompleteDoubanCatalogue()
         val payload = try { JSONObject(response.text) } catch (failure: Exception) {
@@ -295,7 +305,7 @@ class DoubanAnimeRepository(context: PlatformContext) {
     }
 
     private suspend fun read(url: HttpUrl, stage: AnimeSourceStage, requestedRoute: DownloadRouteSnapshot,
-        referer: String, timeoutMillis: Long = 12_000L, catalogue: Boolean = false): AnimeHttpResponse {
+        referer: String, timeoutMillis: Long = ExperiencePolicyStore.get(context).state.value.runtime.doubanDetailReadSeconds.toLong() * 1_000L, catalogue: Boolean = false): AnimeHttpResponse {
         if ((if (catalogue) browseRoute() else route()) != requestedRoute) throw DownloadRouteException("豆瓣资料的网络线路已更改，请按当前线路重新读取。")
         val http = AnimeHttp(DOUBAN_PROVIDER, requestedRoute)
         return try {

@@ -152,7 +152,7 @@ class CopyExploreController(
     }
 
     private suspend fun <T> directoryResult(block: suspend () -> T): Result<T> = try {
-        Result.success(foregroundRequest("拷贝分类") { block() })
+        Result.success(foregroundRequest("拷贝分类", repository.networkRuntime().mangaListReadSeconds.toLong() * 1_000L) { block() })
     } catch (failure: Exception) {
         currentCoroutineContext().ensureActive()
         Result.failure(if (failure is CancellationException) SourceException("分类请求中断，请重试。") else failure)
@@ -256,7 +256,7 @@ class CopyExploreController(
         job = scope.launch {
             try {
                 requireEnabled()
-                val loaded = foregroundRequest("拷贝内容") {
+                val loaded = foregroundRequest("拷贝内容", repository.networkRuntime().mangaListReadSeconds.toLong() * 1_000L) {
                     val topic = before.topic?.let { item ->
                         if (page != 0) item else repository.topic(item.path).let { detail ->
                             detail.copy(coverUrl = detail.coverUrl.ifBlank { item.coverUrl },

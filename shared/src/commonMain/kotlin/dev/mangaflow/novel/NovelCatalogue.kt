@@ -6,6 +6,7 @@ import dev.mangaflow.data.searchFailureMessage
 import dev.mangaflow.experience.ContentCacheKind
 import dev.mangaflow.experience.ContentCachePreferences
 import dev.mangaflow.experience.ExperiencePolicyStore
+import dev.mangaflow.experience.DiscoveryRequestGate
 import dev.mangaflow.net.DownloadRouteException
 import dev.mangaflow.net.DownloadRoutingSettings
 import dev.mangaflow.net.NetworkFailureKind
@@ -94,9 +95,11 @@ internal class NovelCatalogue(
     val feed: NovelFeed,
     private val providers: List<NovelSource>,
     private val versionFor: (String) -> NovelSourceVersion,
+    private val runtimePreferences: () -> dev.mangaflow.experience.ExperienceRuntimePreferences = { dev.mangaflow.experience.ExperienceRuntimePreferences() },
 ) {
     private val searchFragments by lazy { titleFragments(query).take(3) }
-    private val fragmentSlots = Semaphore(2)
+    private val fragmentSlots = DiscoveryRequestGate()
+    private val discoverySlots = DiscoveryRequestGate()
     private val exactTitle by lazy { novelComparisonText(query) }
     private data class SourcePage(val rows: List<NovelBook>, val next: Int?, val lastPage: Int,
         val loadedAt: Long, val term: String, val manualOnly: Boolean)
@@ -156,7 +159,7 @@ internal class NovelCatalogue(
             lifetime = minOf(lifetime, minOf(30_000L, policy.freshMillis(cacheKind, failure = true)) - (now - failure.failedAt))
         }
         if (lifetime <= 0L) return null
-        val copy = NovelCatalogue(query, feed, providers, versionFor)
+        val copy = NovelCatalogue(query, feed, providers, versionFor, runtimePreferences)
         copy.selected = selected
         copy.versions.putAll(selected)
         copy.sources = sources
@@ -307,14 +310,15 @@ internal class NovelCatalogue(
     }
 
     private suspend fun supplement(source: NovelSource, empty: NovelPage): Pair<String, NovelPage> = withContext(Dispatchers.IO) {
-        withTimeout(18_000L) {
+        val runtime = runtimePreferences()
+        withTimeout(runtime.novelFragmentBudgetSeconds.toLong() * 1_000L) {
             var failure: Exception? = null
             for (fragment in searchFragments) {
                 currentCoroutineContext().ensureActive()
                 try {
-                    val found = fragmentSlots.withPermit {
+                    val found = fragmentSlots.read(runtime.novelFragmentParallelism) {
                         currentCoroutineContext().ensureActive()
-                        withTimeout(9_000L) { source.search(fragment, 0) }
+                        withTimeout(runtime.novelFragmentReadSeconds.toLong() * 1_000L) { source.search(fragment, 0) }
                     }
                     if (found.books.isNotEmpty()) return@withTimeout fragment to found
                 } catch (error: Exception) {
@@ -345,19 +349,21 @@ internal class NovelCatalogue(
             val prior = if (page == 0) emptyList() else previousRows
             val firstTerm = if (page == 0) query else pages[id]?.term ?: query
             val job = launch(start = CoroutineStart.LAZY) {
+                val requestScope = this
+                val runtime = runtimePreferences()
                 var tryingFragments = false
-                val slow = if (query.isEmpty()) null else launch {
-                    // Publish one transition per attempt, never a per-frame elapsed timer.
-                    delay(4_000L)
-                    if (current()) {
-                        requests[id]?.slow = true
-                        publish()
-                    }
-                }
+                var slow: Job? = null
                 try {
                     val (original, canSupplement) = withContext(Dispatchers.IO) {
-                        val found = withTimeout(20_000L) {
-                            if (query.isNotBlank()) source.search(firstTerm, page) else source.feed(feed, page)
+                        val found = discoverySlots.read(runtime.novelDiscoveryParallelism) {
+                            if (query.isNotEmpty()) slow = requestScope.launch {
+                                // The configured admission queue is not a slow network response.
+                                delay(runtime.novelSlowMillis.toLong())
+                                if (current()) { requests[id]?.slow = true; publish() }
+                            }
+                            withTimeout(runtime.novelFeedReadSeconds.toLong() * 1_000L) {
+                                if (query.isNotBlank()) source.search(firstTerm, page) else source.feed(feed, page)
+                            }
                         }
                         found to (page == 0 && query.isNotBlank() && found.books.isEmpty() && searchFragments.isNotEmpty())
                     }

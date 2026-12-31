@@ -5,7 +5,7 @@ import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
 
 enum class CacheEvictionOrder { UNUSED_FIRST, LEAST_RECENT, LARGEST_FIRST }
-enum class ExperienceRuntimeGroup { READING, PARALLEL, CACHE, SOURCES, BACKGROUND, DEVICE }
+enum class ExperienceRuntimeGroup { READING, PARALLEL, CACHE, SOURCES, BACKGROUND, DISCOVERY, DEVICE }
 
 /** User-controlled pipeline parameters. Null follows the platform/selected profile, never a hidden manual ceiling. */
 data class ExperienceRuntimePreferences(
@@ -28,6 +28,37 @@ data class ExperienceRuntimePreferences(
     val animeDiscoveryInlineRetryBudgetSeconds: Int = 4,
     val animeScoreReadSeconds: Int = 4,
     val rankingIdentityReadSeconds: Int = 5,
+    val mangaListReadSeconds: Int = 25,
+    val mangaWarmupReadSeconds: Int = 12,
+    val mangaGenreReadSeconds: Int = 8,
+    val mangaSearchPageReadSeconds: Int = 15,
+    val mangaTitleReadSeconds: Int = 8,
+    val mangaAliasReadSeconds: Int = 2,
+    val mangaTagParallelism: Int = 4,
+    val rankingPageReadSeconds: Int = 0,
+    val rankingIdentityBatchSeconds: Int = 8,
+    val doubanSearchReadSeconds: Int = 8,
+    val doubanSearchBudgetSeconds: Int = 18,
+    val doubanDetailReadSeconds: Int = 12,
+    val doubanDetailParallelism: Int = 2,
+    val galCatalogReadSeconds: Int = 15,
+    val galDiscoveryParallelism: Int = 0,
+    val galDiscoveryFreshMinutes: Int = 5,
+    val galDiscoveryRetrySeconds: Int = 20,
+    val galDiscoverySlowMillis: Int = 3500,
+    val galSearchDebounceMillis: Int = 120,
+    val galIdentityBudgetSeconds: Int = 25,
+    val galIdentityReadSeconds: Int = 10,
+    val galDetailReadSeconds: Int = 8,
+    val novelFeedReadSeconds: Int = 20,
+    val novelFragmentBudgetSeconds: Int = 18,
+    val novelFragmentReadSeconds: Int = 9,
+    val novelSlowMillis: Int = 4000,
+    val novelSearchDebounceMillis: Int = 120,
+    val animeDiscoveryParallelism: Int = 0,
+    val mangaSearchParallelism: Int = 0,
+    val novelDiscoveryParallelism: Int = 0,
+    val novelFragmentParallelism: Int = 2,
     val imageConnectSeconds: Int = 20,
     val imageTotalMinutes: Int = 30,
     val materializationMiB: Int? = null,
@@ -81,10 +112,41 @@ enum class ExperienceRuntimeField(
     TILE_DECODES("分块解码", "个", ExperienceRuntimeGroup.PARALLEL, followsAutomatic = true, help = "Windows/iOS区域图片的解码许可；Android由原生图片引擎管理。"),
     CHAPTER_TIMEOUT("目录等待", "秒", ExperienceRuntimeGroup.BACKGROUND, help = "下载目录准备请求的时间预算。"),
     CHECK_TIMEOUT("检查时限", "秒", ExperienceRuntimeGroup.BACKGROUND, help = "一轮线路检查的整体时间预算。"),
-    ANIME_DISCOVERY_READ("番剧发现等待", "秒", ExperienceRuntimeGroup.BACKGROUND, help = "单次公开番剧目录或日历的读取等待；失败保留已有结果。"),
-    ANIME_DISCOVERY_RETRY("番剧发现重试等待", "秒", ExperienceRuntimeGroup.BACKGROUND, minimum = 0, help = "发现页自动重试允许的等待时长；0不在当前请求内等待重试，不会绕过服务端冷却。"),
-    ANIME_SCORE_READ("番剧评分等待", "秒", ExperienceRuntimeGroup.BACKGROUND, help = "补充 AniList 作品身份及评分的等待时长。"),
-    RANKING_IDENTITY_READ("漫画榜单关联等待", "秒", ExperienceRuntimeGroup.BACKGROUND, help = "榜单作品单个外部身份补充的等待时长，不影响榜单本身的读取。"),
+    ANIME_DISCOVERY_READ("番剧发现等待", "秒", ExperienceRuntimeGroup.DISCOVERY, help = "单次公开番剧目录或日历的读取等待；失败保留已有结果。"),
+    ANIME_DISCOVERY_RETRY("番剧发现重试等待", "秒", ExperienceRuntimeGroup.DISCOVERY, minimum = 0, help = "发现页自动重试允许的等待时长；0不在当前请求内等待重试，不会绕过服务端冷却。"),
+    ANIME_SCORE_READ("番剧评分等待", "秒", ExperienceRuntimeGroup.DISCOVERY, help = "补充 AniList 作品身份及评分的等待时长。"),
+    ANIME_DISCOVERY_PARALLEL("番剧发现来源并发", "个", ExperienceRuntimeGroup.DISCOVERY, minimum = 0, help = "同一发现仓库同时读取的实际目录请求数。0 保留原有并行策略。"),
+    MANGA_LIST_READ("漫画发现与分类等待", "秒", ExperienceRuntimeGroup.DISCOVERY, help = "漫画发现、列表和拷贝分类的整体请求预算，失败保留上次可用数据。"),
+    MANGA_WARMUP_READ("漫画下一页预热", "秒", ExperienceRuntimeGroup.DISCOVERY, help = "发现页下一页预读预算，不占用前台请求优先权。"),
+    MANGA_GENRE_READ("漫画类型目录等待", "秒", ExperienceRuntimeGroup.DISCOVERY, help = "单来源类型目录的等待预算。"),
+    MANGA_SEARCH_PAGE("漫画单来源搜索页", "秒", ExperienceRuntimeGroup.DISCOVERY, help = "单个来源每页搜索预算，不改变其分页和命中规则。"),
+    MANGA_SEARCH_PARALLEL("漫画来源读取并发", "个", ExperienceRuntimeGroup.DISCOVERY, minimum = 0, help = "同一检索或类型目录的并发来源数；0 全部独立进行，所有来源仍会完成自己的请求。"),
+    MANGA_TITLE_READ("漫画标题查询等待", "秒", ExperienceRuntimeGroup.DISCOVERY, help = "首个标题拼写的请求等待。"),
+    MANGA_ALIAS_READ("漫画别名查询等待", "秒", ExperienceRuntimeGroup.DISCOVERY, help = "后续别名拼写的请求等待。"),
+    MANGA_TAG_PARALLEL("漫画标签补全并发", "个", ExperienceRuntimeGroup.DISCOVERY, help = "拷贝多标签交集的详情请求并发，保留现有来源限流。"),
+    RANKING_PAGE_READ("漫画榜单读取等待", "秒", ExperienceRuntimeGroup.DISCOVERY, minimum = 0, help = "每页榜单的可选整体等待。0 使用原有网络层时限，不另加截止。"),
+    RANKING_IDENTITY_READ("漫画榜单关联等待", "秒", ExperienceRuntimeGroup.DISCOVERY, help = "榜单作品单个外部身份补充的等待时长，不影响榜单本身的读取。"),
+    RANKING_BATCH_READ("漫画榜单身份总等待", "秒", ExperienceRuntimeGroup.DISCOVERY, help = "进入榜单作品详情时，补充身份资料的整体等待。"),
+    DOUBAN_SEARCH_READ("豆瓣搜索页等待", "秒", ExperienceRuntimeGroup.DISCOVERY, help = "豆瓣番剧搜索初始列表等待。"),
+    DOUBAN_SEARCH_BUDGET("豆瓣校验总等待", "秒", ExperienceRuntimeGroup.DISCOVERY, help = "含首列表和详情分类核验的整体预算。"),
+    DOUBAN_DETAIL_READ("豆瓣资料读取等待", "秒", ExperienceRuntimeGroup.DISCOVERY, help = "豆瓣番剧详情与目录的单次请求等待。"),
+    DOUBAN_DETAIL_PARALLEL("豆瓣详情核验并发", "个", ExperienceRuntimeGroup.DISCOVERY, help = "同时核验番剧类别的实际请求数。"),
+    GAL_CATALOG_READ("游戏来源读取等待", "秒", ExperienceRuntimeGroup.DISCOVERY, help = "Galgame 来源列表、资料与榜单 API 的读取预算。"),
+    GAL_DISCOVERY_PARALLEL("游戏发现来源并发", "个", ExperienceRuntimeGroup.DISCOVERY, minimum = 0, help = "同时加载的 Galgame 发现来源数。0 使用全部启用来源。"),
+    GAL_DISCOVERY_FRESH("游戏发现新鲜期", "分钟", ExperienceRuntimeGroup.DISCOVERY, minimum = 0, help = "公开发现结果的复用时长；0 下次打开重新读取，不清空当前画面。"),
+    GAL_DISCOVERY_RETRY("游戏发现失败重查", "秒", ExperienceRuntimeGroup.DISCOVERY, minimum = 0, help = "失败结果再次打开时的最短复用等待，不绕过来源冷却或授权拒绝。"),
+    GAL_DISCOVERY_SLOW("游戏慢加载提示", "毫秒", ExperienceRuntimeGroup.DISCOVERY, help = "实际来源开始读取后显示慢加载状态的时间，不包含用户设置的排队时间。"),
+    GAL_SEARCH_DEBOUNCE("游戏搜索防抖", "毫秒", ExperienceRuntimeGroup.DISCOVERY, minimum = 0, help = "新的在线关键词提交后等待时长；0 无额外延时。"),
+    GAL_IDENTITY_BUDGET("游戏版本核验总等待", "秒", ExperienceRuntimeGroup.DISCOVERY, help = "单来源相关版本比对的整体请求预算。"),
+    GAL_IDENTITY_READ("游戏作品编号等待", "秒", ExperienceRuntimeGroup.DISCOVERY, help = "作品编号精确核验的单次等待。"),
+    GAL_DETAIL_READ("游戏版本补充等待", "秒", ExperienceRuntimeGroup.DISCOVERY, help = "相关版本补充详情的单次等待。"),
+    NOVEL_FEED_READ("小说发现与搜索等待", "秒", ExperienceRuntimeGroup.DISCOVERY, help = "各轻小说来源每页目录或搜索的等待。"),
+    NOVEL_DISCOVERY_PARALLEL("小说发现来源并发", "个", ExperienceRuntimeGroup.DISCOVERY, minimum = 0, help = "在线小说目录与搜索的单次来源请求并发；0 保留原有并行策略。"),
+    NOVEL_FRAGMENT_BUDGET("小说补充检索总等待", "秒", ExperienceRuntimeGroup.DISCOVERY, help = "首次无结果后别名片段检索的整体预算。"),
+    NOVEL_FRAGMENT_READ("小说补充检索等待", "秒", ExperienceRuntimeGroup.DISCOVERY, help = "单个片段检索的等待预算，保留来源实际冷却。"),
+    NOVEL_FRAGMENT_PARALLEL("小说补充检索并发", "个", ExperienceRuntimeGroup.DISCOVERY, help = "首次无结果后补充标题检索的实际并发数；不覆盖原来源冷却。"),
+    NOVEL_SLOW("小说慢加载提示", "毫秒", ExperienceRuntimeGroup.DISCOVERY, help = "线上小说搜索开始后提示慢请求的时间。"),
+    NOVEL_SEARCH_DEBOUNCE("小说搜索防抖", "毫秒", ExperienceRuntimeGroup.DISCOVERY, minimum = 0, help = "确认关键词后等待时间；0 无额外延时。"),
     IMAGE_CONNECT("图片连接", "秒", ExperienceRuntimeGroup.BACKGROUND, help = "图片建立连接的等待；平台不支持独立连接计时的端使用请求时限。"),
     IMAGE_TOTAL("单图总时限", "分钟", ExperienceRuntimeGroup.BACKGROUND, help = "单次图片传输的整体时限；无新数据等待单独在多源恢复中配置。"),
     MATERIALIZATION("图片处理内存", "MiB", ExperienceRuntimeGroup.CACHE, followsAutomatic = true, help = "图片处理工作预算，含脚本压缩缓冲、原生JM还原及增强分块缓冲，与单图压缩大小和磁盘窗口分开。增强在此额度内选择兼容分块；原生模型内部内存另受设备保护，额度不是实测RSS。"),
@@ -116,6 +178,37 @@ enum class ExperienceRuntimeField(
         CHAPTER_TIMEOUT -> p.chapterPreparationTimeoutSeconds; CHECK_TIMEOUT -> p.networkCheckTimeoutSeconds; IMAGE_CONNECT -> p.imageConnectSeconds; IMAGE_TOTAL -> p.imageTotalMinutes
         ANIME_DISCOVERY_READ -> p.animeDiscoveryReadSeconds; ANIME_DISCOVERY_RETRY -> p.animeDiscoveryInlineRetryBudgetSeconds
         ANIME_SCORE_READ -> p.animeScoreReadSeconds; RANKING_IDENTITY_READ -> p.rankingIdentityReadSeconds
+        MANGA_LIST_READ -> p.mangaListReadSeconds
+        MANGA_WARMUP_READ -> p.mangaWarmupReadSeconds
+        MANGA_GENRE_READ -> p.mangaGenreReadSeconds
+        MANGA_SEARCH_PAGE -> p.mangaSearchPageReadSeconds
+        MANGA_TITLE_READ -> p.mangaTitleReadSeconds
+        MANGA_ALIAS_READ -> p.mangaAliasReadSeconds
+        MANGA_TAG_PARALLEL -> p.mangaTagParallelism
+        RANKING_PAGE_READ -> p.rankingPageReadSeconds
+        RANKING_BATCH_READ -> p.rankingIdentityBatchSeconds
+        DOUBAN_SEARCH_READ -> p.doubanSearchReadSeconds
+        DOUBAN_SEARCH_BUDGET -> p.doubanSearchBudgetSeconds
+        DOUBAN_DETAIL_READ -> p.doubanDetailReadSeconds
+        DOUBAN_DETAIL_PARALLEL -> p.doubanDetailParallelism
+        GAL_CATALOG_READ -> p.galCatalogReadSeconds
+        GAL_DISCOVERY_PARALLEL -> p.galDiscoveryParallelism
+        GAL_DISCOVERY_FRESH -> p.galDiscoveryFreshMinutes
+        GAL_DISCOVERY_RETRY -> p.galDiscoveryRetrySeconds
+        GAL_DISCOVERY_SLOW -> p.galDiscoverySlowMillis
+        GAL_SEARCH_DEBOUNCE -> p.galSearchDebounceMillis
+        GAL_IDENTITY_BUDGET -> p.galIdentityBudgetSeconds
+        GAL_IDENTITY_READ -> p.galIdentityReadSeconds
+        GAL_DETAIL_READ -> p.galDetailReadSeconds
+        NOVEL_FEED_READ -> p.novelFeedReadSeconds
+        NOVEL_FRAGMENT_BUDGET -> p.novelFragmentBudgetSeconds
+        NOVEL_FRAGMENT_READ -> p.novelFragmentReadSeconds
+        NOVEL_SLOW -> p.novelSlowMillis
+        NOVEL_SEARCH_DEBOUNCE -> p.novelSearchDebounceMillis
+        ANIME_DISCOVERY_PARALLEL -> p.animeDiscoveryParallelism
+        MANGA_SEARCH_PARALLEL -> p.mangaSearchParallelism
+        NOVEL_DISCOVERY_PARALLEL -> p.novelDiscoveryParallelism
+        NOVEL_FRAGMENT_PARALLEL -> p.novelFragmentParallelism
         MATERIALIZATION -> p.materializationMiB; MAX_IMAGE -> p.maxImageMiB; SCRIPT_PIXELS -> p.scriptDecodeMiPixels; FALLBACK_PIXELS -> p.fallbackDecodeMiPixels
         RESOURCE_SAMPLE -> p.resourceSampleSeconds; CACHE_SAMPLE -> p.cacheSampleSeconds; DISK_RESERVE -> p.diskReserveMiB
         DISK_RECOVERY -> p.diskRecoveryMiB; CATALOG -> p.catalogMiB; CATALOG_MEMORY -> p.catalogMemoryMiB; CATALOG_ENTRIES -> p.catalogMemoryEntries; MEMORY_RECOVERY -> p.memoryRecoverySeconds
@@ -134,6 +227,37 @@ enum class ExperienceRuntimeField(
             CHAPTER_TIMEOUT -> p.copy(chapterPreparationTimeoutSeconds = n!!); CHECK_TIMEOUT -> p.copy(networkCheckTimeoutSeconds = n!!); IMAGE_CONNECT -> p.copy(imageConnectSeconds = n!!); IMAGE_TOTAL -> p.copy(imageTotalMinutes = n!!)
             ANIME_DISCOVERY_READ -> p.copy(animeDiscoveryReadSeconds = n!!); ANIME_DISCOVERY_RETRY -> p.copy(animeDiscoveryInlineRetryBudgetSeconds = n!!)
             ANIME_SCORE_READ -> p.copy(animeScoreReadSeconds = n!!); RANKING_IDENTITY_READ -> p.copy(rankingIdentityReadSeconds = n!!)
+            MANGA_LIST_READ -> p.copy(mangaListReadSeconds = n!!)
+            MANGA_WARMUP_READ -> p.copy(mangaWarmupReadSeconds = n!!)
+            MANGA_GENRE_READ -> p.copy(mangaGenreReadSeconds = n!!)
+            MANGA_SEARCH_PAGE -> p.copy(mangaSearchPageReadSeconds = n!!)
+            MANGA_TITLE_READ -> p.copy(mangaTitleReadSeconds = n!!)
+            MANGA_ALIAS_READ -> p.copy(mangaAliasReadSeconds = n!!)
+            MANGA_TAG_PARALLEL -> p.copy(mangaTagParallelism = n!!)
+            RANKING_PAGE_READ -> p.copy(rankingPageReadSeconds = n!!)
+            RANKING_BATCH_READ -> p.copy(rankingIdentityBatchSeconds = n!!)
+            DOUBAN_SEARCH_READ -> p.copy(doubanSearchReadSeconds = n!!)
+            DOUBAN_SEARCH_BUDGET -> p.copy(doubanSearchBudgetSeconds = n!!)
+            DOUBAN_DETAIL_READ -> p.copy(doubanDetailReadSeconds = n!!)
+            DOUBAN_DETAIL_PARALLEL -> p.copy(doubanDetailParallelism = n!!)
+            GAL_CATALOG_READ -> p.copy(galCatalogReadSeconds = n!!)
+            GAL_DISCOVERY_PARALLEL -> p.copy(galDiscoveryParallelism = n!!)
+            GAL_DISCOVERY_FRESH -> p.copy(galDiscoveryFreshMinutes = n!!)
+            GAL_DISCOVERY_RETRY -> p.copy(galDiscoveryRetrySeconds = n!!)
+            GAL_DISCOVERY_SLOW -> p.copy(galDiscoverySlowMillis = n!!)
+            GAL_SEARCH_DEBOUNCE -> p.copy(galSearchDebounceMillis = n!!)
+            GAL_IDENTITY_BUDGET -> p.copy(galIdentityBudgetSeconds = n!!)
+            GAL_IDENTITY_READ -> p.copy(galIdentityReadSeconds = n!!)
+            GAL_DETAIL_READ -> p.copy(galDetailReadSeconds = n!!)
+            NOVEL_FEED_READ -> p.copy(novelFeedReadSeconds = n!!)
+            NOVEL_FRAGMENT_BUDGET -> p.copy(novelFragmentBudgetSeconds = n!!)
+            NOVEL_FRAGMENT_READ -> p.copy(novelFragmentReadSeconds = n!!)
+            NOVEL_SLOW -> p.copy(novelSlowMillis = n!!)
+            NOVEL_SEARCH_DEBOUNCE -> p.copy(novelSearchDebounceMillis = n!!)
+            ANIME_DISCOVERY_PARALLEL -> p.copy(animeDiscoveryParallelism = n!!)
+            MANGA_SEARCH_PARALLEL -> p.copy(mangaSearchParallelism = n!!)
+            NOVEL_DISCOVERY_PARALLEL -> p.copy(novelDiscoveryParallelism = n!!)
+            NOVEL_FRAGMENT_PARALLEL -> p.copy(novelFragmentParallelism = n!!)
             MATERIALIZATION -> p.copy(materializationMiB = n); MAX_IMAGE -> p.copy(maxImageMiB = n!!); SCRIPT_PIXELS -> p.copy(scriptDecodeMiPixels = n!!); FALLBACK_PIXELS -> p.copy(fallbackDecodeMiPixels = n)
             RESOURCE_SAMPLE -> p.copy(resourceSampleSeconds = n!!); CACHE_SAMPLE -> p.copy(cacheSampleSeconds = n!!); DISK_RESERVE -> p.copy(diskReserveMiB = n)
             DISK_RECOVERY -> p.copy(diskRecoveryMiB = n!!); CATALOG -> p.copy(catalogMiB = n); CATALOG_MEMORY -> p.copy(catalogMemoryMiB = n!!); CATALOG_ENTRIES -> p.copy(catalogMemoryEntries = n!!); MEMORY_RECOVERY -> p.copy(memoryRecoverySeconds = n!!)

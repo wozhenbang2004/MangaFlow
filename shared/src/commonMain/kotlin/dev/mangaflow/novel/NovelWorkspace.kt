@@ -514,9 +514,10 @@ internal fun NovelWorkspace(
     val sourceOptions = if (typedQuery.isNotBlank()) searchOptions else remember(services.online, tab.feed) {
         services.online.map { source -> NovelSourceOption(source.id, source.label, tab.feed in source.feeds) }
     }
+    val discoveryPolicy = ExperiencePolicyStore.get(LocalMangaContext.current)
     LaunchedEffect(typedQuery) {
         if (typedQuery == committedQuery) return@LaunchedEffect
-        if (typedQuery.isNotBlank()) delay(120)
+        if (typedQuery.isNotBlank()) delay(discoveryPolicy.state.value.runtime.novelSearchDebounceMillis.toLong())
         if (query.trim() == typedQuery) committedQuery = typedQuery
     }
     val workspaceOwner = rememberSaveable(services) { randomUuid() }
@@ -531,7 +532,8 @@ internal fun NovelWorkspace(
             catalogues.remove(oldest)?.cancelRequests()
         }
         (cached ?: services.catalogueReturn.take(workspaceOwner, scopeKey.query, scopeKey.feed, selectedVersions)
-            ?: NovelCatalogue(scopeKey.query, scopeKey.feed, services.online, services::catalogueVersion))
+            ?: NovelCatalogue(scopeKey.query, scopeKey.feed, services.online, services::catalogueVersion,
+                runtimePreferences = { discoveryPolicy.state.value.runtime }))
             .also { catalogues[scopeKey] = it }
     }
     LaunchedEffect(versions, catalogue) {

@@ -1129,7 +1129,7 @@ internal fun GalgameStage(
                             val life by lifecycle.currentStateAsState()
                             val inputs = LocalPlatformAccessibilityPreferences.current
                             val rotation = LocalMotionEnabled.current && !inputs.touchExploration
-                            val canRotate by rememberUpdatedState(rotation && enabled && atStart && focusedGameId == null &&
+                            val canRotate by rememberUpdatedState(rotation && enabled && atStart && tileInput.focusedId == null && !keyboardNavigation() &&
                                 !draggingShelf && tileInput.menuId == null && !posterHovered && !hovered &&
                                 !posterFocused && !artFocused && !pressed &&
                                 pendingGameId == null && featuredGames.size > 1 &&
@@ -2180,6 +2180,10 @@ private fun GalStageHeader(
                                 val duration = galTrackedTime(window.session.elapsedMillis().coerceAtLeast(1L))
                                 add(ActionMenuEntry("回到游戏 · $duration · ${window.title}", enabled = window.enabled,
                                     icon = Icons.Outlined.SportsEsports, onClick = window.resume))
+                                window.close?.let { close ->
+                                    add(ActionMenuEntry("退出游戏 · ${window.title}", enabled = window.enabled,
+                                        icon = Icons.Outlined.Close, onClick = close))
+                                }
                             }
                             if (onPicks != null && discoveryLayout?.picks != true)
                                 add(ActionMenuEntry("为你选", enabled = !busy, icon = Icons.Outlined.AutoAwesome, onClick = onPicks))

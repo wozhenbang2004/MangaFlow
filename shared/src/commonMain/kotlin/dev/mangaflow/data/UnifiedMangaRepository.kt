@@ -5,6 +5,7 @@ import dev.mangaflow.experience.ContentCacheKind
 import kotlin.concurrent.Volatile
 import kotlin.time.TimeSource
 
+import dev.mangaflow.experience.DiscoveryRequestGate
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
 
@@ -451,6 +452,8 @@ class UnifiedMangaRepository(
             ensureEligibility(eligibility, sourceId)
             if (scope != ordinaryGenreScope()) throw CancellationException("漫画类型目录的来源或线路已更改。")
         }
+        val directoryGate = DiscoveryRequestGate()
+        val runtime = copy.networkRuntime()
         val results = genreSources(eligibility).map { source -> async {
             val sourceId = source.info.id
             ensureCurrent(sourceId)
@@ -462,8 +465,11 @@ class UnifiedMangaRepository(
                 return@async Triple(sourceId, cached.tags, null)
             }
             try {
-                val choices = withTimeoutOrNull(8_000L) {
-                    diagnostics.track(sourceId, SourceStage.CATALOGUE) { source.adapter.genreDirectory() }
+                val choices = directoryGate.read(runtime.mangaSearchParallelism) {
+                    ensureCurrent(sourceId)
+                    withTimeoutOrNull(runtime.mangaGenreReadSeconds.toLong() * 1_000L) {
+                        diagnostics.track(sourceId, SourceStage.CATALOGUE) { source.adapter.genreDirectory() }
+                    }
                 } ?: throw SourceException("读取类型目录超时，请重试。")
                 val tags = choices.asSequence().filter { it.id.isNotBlank() && it.title.isNotBlank() }
                     .distinctBy(SourceChoice::id).take(1_000).map { mangaGenreTag(sourceId, it.id, it.title) }.toList()
@@ -686,7 +692,9 @@ class UnifiedMangaRepository(
         // Unicode folding/transliteration are query work, not per-adapter work.
         val title = if (target == SearchTarget.TITLE && tags.isEmpty())
             TitleQuery(text) else null
-        // Different sources start independently; each adapter retains its own request limits.
+        // Different sources start independently by default; an optional user budget queues requests without dropping providers.
+        val runtime = copy.networkRuntime()
+        val searchGate = DiscoveryRequestGate()
         kotlinx.coroutines.coroutineScope {
             var running = 0
             fun start(sourceId: String, initialPage: Int, refresh: Boolean, attempt: Int = 0) {
@@ -709,14 +717,17 @@ class UnifiedMangaRepository(
                             currentCoroutineContext().ensureActive()
                             ensureEligibility(eligibility, sourceId)
                             val cursor = page
-                            val result = withTimeout(15_000L) {
-                                if (title != null) {
-                                    if (cursor == 0) firstTitlePage(sourceId, title, refresh) { variant = it }
-                                    else searchSource(sourceId, title.terms.getOrNull(variant)
-                                        ?: throw SourceException("搜索条件已变化，请重新搜索。"),
-                                        cursor, forceRefresh = refresh, adult = false)
-                                } else listing(SearchKey(sourceId, text, cursor, adult = false, target = target, tags = tags)) {
-                                    searchSourceFields(sourceId, text, cursor, target, tags)
+                            val result = searchGate.read(runtime.mangaSearchParallelism) {
+                                ensureEligibility(eligibility, sourceId)
+                                withTimeout(runtime.mangaSearchPageReadSeconds.toLong() * 1_000L) {
+                                    if (title != null) {
+                                        if (cursor == 0) firstTitlePage(sourceId, title, refresh) { variant = it }
+                                        else searchSource(sourceId, title.terms.getOrNull(variant)
+                                            ?: throw SourceException("搜索条件已变化，请重新搜索。"),
+                                            cursor, forceRefresh = refresh, adult = false)
+                                    } else listing(SearchKey(sourceId, text, cursor, adult = false, target = target, tags = tags)) {
+                                        searchSourceFields(sourceId, text, cursor, target, tags)
+                                    }
                                 }
                             }
                             next = if (result.hasMore) result.nextPage ?: (cursor + 1) else null
@@ -840,7 +851,9 @@ class UnifiedMangaRepository(
         for ((index, term) in spelling.terms.withIndex()) {
             currentCoroutineContext().ensureActive()
             val result = try {
-                withTimeoutOrNull(if (index == 0) 8_000L else 2_000L) {
+                withTimeoutOrNull(copy.networkRuntime().let { runtime ->
+                    (if (index == 0) runtime.mangaTitleReadSeconds else runtime.mangaAliasReadSeconds).toLong() * 1_000L
+                }) {
                     searchSource(sourceId, term, 0, forceRefresh = forceRefresh, adult = false)
                 } ?: throw SourceException("该来源搜索超时，请重试。")
             } catch (cancel: CancellationException) {

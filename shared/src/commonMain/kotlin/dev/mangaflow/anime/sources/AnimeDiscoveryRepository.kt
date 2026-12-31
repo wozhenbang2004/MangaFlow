@@ -32,6 +32,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import dev.mangaflow.experience.ExperiencePolicyStore
+import dev.mangaflow.experience.DiscoveryRequestGate
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.daysUntil
@@ -47,7 +48,8 @@ internal data class AnimeCachedDiscoveryPage(val value: AnimeDiscoveryPage, val 
 class AnimeDiscoveryRepository(private val context: PlatformContext) {
     init { DownloadRoutingStore.get(context) }
     private val cache = AnimeMetadataCache.get(context)
-    private val douban = DoubanAnimeRepository(context)
+    private val discoveryGate = DiscoveryRequestGate()
+    private val douban = DoubanAnimeRepository(context, discoveryGate)
     private val calendarMutex = Mutex()
 
     internal fun route(query: AnimeDiscoveryQuery): DownloadRouteSnapshot =
@@ -211,9 +213,9 @@ class AnimeDiscoveryRepository(private val context: PlatformContext) {
         val generation = cache.generation
         val http = AnimeHttp(providerId(query), route)
         return try {
-            suspend fun read(): JSONObject {
+            suspend fun read(): JSONObject = discoveryGate.read(ExperiencePolicyStore.get(context).state.value.runtime.animeDiscoveryParallelism) {
                 checkRoute(query, route)
-                return withTimeoutOrNull(readMillis) {
+                withTimeoutOrNull(readMillis) {
                     when {
                         query.calendar -> {
                             val response = http.request(animePublicUrl("https://api.bgm.tv/calendar"), AnimeSourceStage.METADATA)
@@ -233,7 +235,7 @@ class AnimeDiscoveryRepository(private val context: PlatformContext) {
             val response = try { read() } catch (failure: AnimeSourceException) {
                 // Discovery POSTs are read-only API queries. Never replay writes, schema
                 // failures, access verification, or a server cooldown too long for this fetch.
-                if (forceRefresh || failure.stopsAutomaticDiscovery ||
+                if (forceRefresh || retryBudgetMillis == 0L || failure.stopsAutomaticDiscovery ||
                     networkFailureKind(failure) == NetworkFailureKind.NO_NETWORK) throw failure
                 val wait = discoveryRetryDelay(failure, transientDelay = 450L)
                     ?.takeIf { it <= retryBudgetMillis } ?: throw failure

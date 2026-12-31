@@ -29,6 +29,13 @@ internal class OpenGrant(val token: String, private val renewal: String, val exp
     init { require(token.isNotBlank() && renewal.isNotBlank()) { "网盘未返回完整授权" } }
     fun encode(): String = JSONObject().put("access", token).put("renew", renewal).put("expires", expires).toString()
 
+    // Re-authorizing an existing official app may reuse its protected client secret.
+    // This value stays inside the registration/transport path, never in UI state.
+    internal fun applicationSecret(kind: CloudKind): String {
+        require(kind == CloudKind.BAIDU || kind == CloudKind.ALIPAN)
+        return JSONObject(renewal).getString("secret").also { require(it.isNotBlank()) }
+    }
+
     suspend fun renew(account: CloudAccount, client: NetworkClient): OpenGrant = when (account.kind) {
         CloudKind.ONEDRIVE -> renewOneDrive(client, account.username, renewal)
         CloudKind.ALIPAN -> renewAlipan(client, account.username, renewal)

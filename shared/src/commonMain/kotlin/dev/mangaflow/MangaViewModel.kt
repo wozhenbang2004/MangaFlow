@@ -1187,13 +1187,13 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
         if (!matches() || lastDiscoveryPreparation == request) return
         var owned: PreparedDiscoveryPage? = null
         try {
-            val ready = withTimeoutOrNull(12_000L) {
+            val ready = withTimeoutOrNull(ExperiencePolicyStore.get(application).state.value.runtime.mangaWarmupReadSeconds.toLong() * 1_000L) {
                 ExperiencePolicyStore.get(application).withBrowseWarmupAdmission("copy", estimatedBytes = SourceHttp.MAX_TEXT_BYTES) {
                     if (!matches() || lastDiscoveryPreparation == request) return@withBrowseWarmupAdmission false
                     preparedDiscoveryPage?.result?.cancel()
                     lastDiscoveryPreparation = request
                     val result = viewModelScope.async(start = CoroutineStart.LAZY) {
-                        foregroundRequest("漫画列表") {
+                        foregroundRequest("漫画列表", ExperiencePolicyStore.get(application).state.value.runtime.mangaListReadSeconds.toLong() * 1_000L) {
                             community.browse(expected.mode, expected.period, expected.audience, expected.page + 1)
                         }
                     }
@@ -1348,7 +1348,7 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
             if (!forceRefresh && revision != null && page == 0 &&
                 ExperiencePolicyStore.get(application).usage.value.resources.networkAvailable == false)
                 throw SourceException("设备网络未连接。")
-            val (result, replacement, loadedPage) = foregroundRequest("漫画列表") {
+            val (result, replacement, loadedPage) = foregroundRequest("漫画列表", ExperiencePolicyStore.get(application).state.value.runtime.mangaListReadSeconds.toLong() * 1_000L) {
                 val query = state.query.trim()
                 var result = when {
                     prepared != null -> prepared.result.await().also {
@@ -1829,7 +1829,7 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                 // enrichment, but validate every candidate against the final evidence before use.
                 val identity = async {
                     val work = if (!enrich) initial else try {
-                        withTimeoutOrNull(8_000L) { siteRankingsRepository.enrich(initial) } ?: initial
+                        withTimeoutOrNull(ExperiencePolicyStore.get(application).state.value.runtime.rankingIdentityBatchSeconds.toLong() * 1_000L) { siteRankingsRepository.enrich(initial) } ?: initial
                     } catch (_: Exception) {
                         currentCoroutineContext().ensureActive()
                         initial

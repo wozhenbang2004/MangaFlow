@@ -71,7 +71,7 @@ internal suspend fun launchJapaneseGalGame(game: GalGame, executable: Path, requ
                 .redirectOutput(ProcessBuilder.Redirect.DISCARD)
                 .redirectError(ProcessBuilder.Redirect.DISCARD)
                 .start()
-            GalLaunchResult(GalLaunchStatus.HANDED_OFF, "已将日语转区启动交给 " + title + "。")
+            GalLaunchResult(GalLaunchStatus.HANDED_OFF, "已将日语转区启动交给 " + title + "。此方式没有返回可控的游戏主进程，请在独立游戏窗口保存并退出。")
         } catch (_: IOException) {
             GalLaunchResult(GalLaunchStatus.FAILED, "无法启动 " + title + "，请检查安装和游戏目录。")
         } catch (_: SecurityException) {

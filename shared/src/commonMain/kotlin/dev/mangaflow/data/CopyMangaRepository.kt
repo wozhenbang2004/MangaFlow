@@ -43,8 +43,10 @@ class CopyMangaRepository(
     private val config: CopyMangaConfig = CopyMangaConfig(),
     private val identityProvider: () -> CopyAnonymousIdentity = { CopyAnonymousIdentity.create() },
     private val cachePreferences: () -> ContentCachePreferences = { ContentCachePreferences() },
+    private val runtimePreferences: () -> dev.mangaflow.experience.ExperienceRuntimePreferences = { dev.mangaflow.experience.ExperienceRuntimePreferences() },
 ) : MangaRepository {
     internal fun contentCachePolicy(): ContentCachePreferences = cachePreferences()
+    internal fun networkRuntime(): dev.mangaflow.experience.ExperienceRuntimePreferences = runtimePreferences()
     private fun freshNanos(kind: ContentCacheKind): Long =
         cachePreferences().freshMillis(kind).coerceIn(0L, Long.MAX_VALUE / 1_000_000L) * 1_000_000L
     private val webOrigin = checkedOrigin(config.websiteOrigin)
@@ -268,7 +270,7 @@ class CopyMangaRepository(
             if (keyword.isBlank() && tags.isEmpty()) return@withContext MangaPage(emptyList(), false)
             val keywordSource = keyword.isNotBlank()
             val needsIntersection = tags.isNotEmpty() && (keywordSource || tags.size > 1)
-            val permits = Semaphore(4)
+            val permits = Semaphore(networkRuntime().mangaTagParallelism)
             val matched = mutableListOf<Manga>()
             var cursor = page
             var more = true

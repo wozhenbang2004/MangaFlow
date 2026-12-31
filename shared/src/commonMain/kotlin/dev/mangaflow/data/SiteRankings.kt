@@ -312,11 +312,14 @@ class SiteRankingsRepository(context: PlatformContext) {
 
     suspend fun page(selection: SiteRankingSelection, page: Int): SiteRankingPage = withContext(Dispatchers.IO) {
         require(selection.valid() && page in 0..199) { "榜单范围或页码无效。" }
-        when (selection.site) {
+        suspend fun load() = when (selection.site) {
             RankingSite.BANGUMI -> bangumi(selection, page)
             RankingSite.ANILIST -> aniList(selection, page)
             RankingSite.MYANIMELIST -> myAnimeList(selection, page)
         }
+        val budget = ExperiencePolicyStore.get(cacheContext).state.value.runtime.rankingPageReadSeconds.toLong() * 1_000L
+        if (budget == 0L) load() else withTimeoutOrNull(budget) { load() }
+            ?: throw SourceException("读取榜单超时，请检查网络后重试。", selection.site.home)
     }
 
     private suspend fun bangumi(selection: SiteRankingSelection, page: Int): SiteRankingPage {

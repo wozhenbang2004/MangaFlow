@@ -163,7 +163,7 @@ private class RegisteredDrives(private val context: PlatformContext) : DriveAcco
         onCode: suspend (String, String) -> Unit): CloudAccount {
         require(account.kind == CloudKind.BAIDU || account.kind == CloudKind.ALIPAN || account.kind == CloudKind.ONEDRIVE)
         if (account.kind == CloudKind.ONEDRIVE) require(password.isEmpty()) { "OneDrive 公共客户端无需密钥" }
-        else require(password.isNotBlank()) { "请填写已获批应用的密钥" }
+        else require(password.isNotBlank() || account.id.isNotBlank()) { "请填写已获批应用的密钥" }
         return register(account, password.trim(), onCode)
     }
 
@@ -191,15 +191,26 @@ private class RegisteredDrives(private val context: PlatformContext) : DriveAcco
         val features: Set<CloudCapability>
         // Network work stays outside the registration lock. A changed user cannot inherit a previous library.
         if (draft.kind.nativeApi) {
+            val appSecret = if (onCode != null && draft.kind in setOf(CloudKind.BAIDU, CloudKind.ALIPAN) && password.isBlank()) {
+                // The registration and account identity must still be the same. Read only
+                // the already-protected developer credential, not a browser login or password.
+                check(previous != null && previous.account.secretKey == draft.secretKey) { "请填写已获批应用的密钥。" }
+                try {
+                    OpenGrant.decode(authorization(previous.account) ?: throw DriveAuthRequired())
+                        .applicationSecret(draft.kind)
+                } catch (_: Exception) {
+                    error("本机原应用密钥不可用，请重新填写已获批应用的密钥后授权。")
+                }
+            } else password
             val grant = when {
                 draft.kind == CloudKind.ONEDRIVE && onCode != null ->
                     openExchange(context) { signInOneDrive(it, draft.username, onCode) }
                 draft.kind == CloudKind.PAN115 && onCode != null ->
                     openExchange(context) { signIn115(it, draft.username) { url -> onCode(url, "") } }
                 draft.kind == CloudKind.ALIPAN && onCode != null ->
-                    openExchange(context) { signInAlipan(it, draft.username, password, onCode) }
+                    openExchange(context) { signInAlipan(it, draft.username, appSecret, onCode) }
                 draft.kind == CloudKind.BAIDU && onCode != null ->
-                    openExchange(context) { signInBaidu(it, draft.username, password, onCode) }
+                    openExchange(context) { signInBaidu(it, draft.username, appSecret, onCode) }
                 draft.kind == CloudKind.PAN123 && password.isNotBlank() ->
                     openExchange(context) { exchange123(it, draft.username, password.trim()) }
                 previous != null && password.isEmpty() -> null

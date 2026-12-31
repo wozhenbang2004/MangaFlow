@@ -127,7 +127,8 @@ internal class MangaApplicationServices private constructor(context: PlatformCon
     val relayLink = RelayLinkController.get(application)
     private val sourcePreferences = preferences(application, "mangaflow_library")
     val copyRepository = CopyMangaRepository(identityProvider = { CopyAnonymousIdentityStore.load(application) },
-        cachePreferences = { dev.mangaflow.experience.contentCachePreferences(application) })
+        cachePreferences = { dev.mangaflow.experience.contentCachePreferences(application) },
+        runtimePreferences = { ExperiencePolicyStore.get(application).state.value.runtime })
     val komiicSource = KomiicBodySource {
         sourcePreferences.getString("body_source_komiic_domain", KomiicBodySource.BASE_URLS.first())
             ?.takeIf { it in KomiicBodySource.BASE_URLS } ?: KomiicBodySource.BASE_URLS.first()

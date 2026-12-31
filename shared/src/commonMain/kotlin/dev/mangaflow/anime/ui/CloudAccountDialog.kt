@@ -395,15 +395,16 @@ private fun ColumnScope.DriveForm(
     }
     if (account == null) {
         if (picking) {
-            DriveHint("选择网盘服务。每台设备单独授权。")
+            DriveHint("选择网盘服务。每台设备单独授权。使用官方授权的网盘不会要求你把网盘账号密码或浏览器 Cookie 交给 Kayo。")
             CloudKind.entries.forEach { kind ->
                 SettingsLinkRow(kind.label, when (kind) {
                     CloudKind.WEBDAV -> "已有的 HTTPS 文件目录"
-                    CloudKind.OPENLIST -> "夸克等已授权挂载的网盘"
+                    CloudKind.OPENLIST -> "已有合法授权的网盘挂载"
                     CloudKind.ONEDRIVE -> "个人账号 · 设备码授权"
                     CloudKind.PAN123 -> "开放平台应用授权"
                     CloudKind.PAN115 -> "App ID · 扫码授权"
-                    else -> "开放平台应用 · 扫码授权"
+                    CloudKind.BAIDU -> "官方设备码/网页登录 · 需获批应用"
+                    CloudKind.ALIPAN -> "官方扫码 · 需获批应用"
                 }, Icons.Outlined.CloudSync, compact = true, enabled = active) {
                     if (draft.kind != kind) {
                         password = ""
@@ -413,6 +414,13 @@ private fun ColumnScope.DriveForm(
                     picking = false
                 }
             }
+            val official = androidx.compose.ui.platform.LocalUriHandler.current
+            SettingsLinkRow("夸克网盘", "官方网页版 · 尚未获 Kayo 直接文件授权",
+                Icons.Outlined.CloudSync, compact = true, enabled = active) {
+                if (canStartAccountAction() && runCatching { official.openUri("https://pan.quark.cn/") }.isFailure)
+                    navigation.error = "无法打开夸克官方页面，请稍后重试。"
+            }
+            DriveHint("夸克支持官方网页和官方网盘 Skill，但 Kayo 暂无获得授权的直接文件 API。打开官网不会把登录态转交 Kayo；已有符合服务条款的授权挂载仍可在 OpenList 中连接。")
             return
         }
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -423,10 +431,25 @@ private fun ColumnScope.DriveForm(
             CloudKind.PAN115 -> "填写获批应用的 App ID，随后用 115 客户端扫码。"
             CloudKind.ONEDRIVE -> "使用允许个人账号和设备码登录的 Microsoft 应用 ID。授权文件读写后，可将分享复制到指定目录。"
             CloudKind.PAN123 -> "使用本人 123 云盘开放平台应用的凭据授权。可将视频直链转存到非根目录。"
-            CloudKind.ALIPAN, CloudKind.BAIDU -> "填写本人获批应用的凭据，随后在官方页面确认授权。"
-            CloudKind.OPENLIST -> "填写 OpenList 站点地址。可直接浏览已授权挂载的夸克等目录。"
+            CloudKind.BAIDU -> "通过百度官方设备码页面登录并确认网盘权限。首先需要本人在百度网盘开放平台注册并获批的应用 API Key 与 Secret Key；这里不是百度账号密码输入框。"
+            CloudKind.ALIPAN -> "通过阿里云盘官方扫码确认网盘权限。首先需要本人获批的开放平台 Client ID 与 Client Secret；这里不是阿里云盘账号密码输入框。"
+            CloudKind.OPENLIST -> "填写已有的 HTTPS OpenList 站点。仅连接本人已获合法授权、且服务允许的挂载目录；不是网盘官网登录入口。"
             else -> "填写公网可访问的 HTTPS 地址。匿名目录可留空用户名和密码。"
         })
+        if (draft.kind == CloudKind.BAIDU || draft.kind == CloudKind.ALIPAN || draft.kind == CloudKind.OPENLIST) {
+            val official = androidx.compose.ui.platform.LocalUriHandler.current
+            val (label, url) = when (draft.kind) {
+                CloudKind.BAIDU -> "打开百度网盘开放平台 · 申请应用" to "https://pan.baidu.com/union"
+                CloudKind.ALIPAN -> "查看阿里云盘官方第三方应用信息" to "https://www.aliyundrive.com/download/externalApplications"
+                else -> "查看夸克官方网页版与授权方式" to "https://pan.quark.cn/"
+            }
+            MotionTextButton(onClick = {
+                if (canStartAccountAction() && runCatching { official.openUri(url) }.isFailure)
+                    navigation.error = "无法打开官方页面，请稍后重试。"
+            }, enabled = active) { Text(label) }
+            if (draft.kind == CloudKind.BAIDU || draft.kind == CloudKind.ALIPAN)
+                DriveHint("没有获批应用凭据时，Kayo 无法代发官方文件权限授权；请使用官方应用或申请后再回来。")
+        }
         if (!native) AnimeTextField(draft.endpoint, { draft = draft.copy(endpoint = it) },
             if (draft.kind == CloudKind.OPENLIST) "OpenList 站点地址" else "WebDAV 地址",
             enabled = active, emptyHint = "https://")
@@ -434,8 +457,9 @@ private fun ColumnScope.DriveForm(
             when (draft.kind) {
                 CloudKind.PAN115 -> "已获批的应用 App ID"
                 CloudKind.ONEDRIVE -> "应用程序（客户端）ID"
-                CloudKind.PAN123, CloudKind.ALIPAN -> "Client ID"
-                CloudKind.BAIDU -> "API Key"
+                CloudKind.PAN123 -> "Client ID"
+                CloudKind.ALIPAN -> "应用 Client ID（不是网盘账号）"
+                CloudKind.BAIDU -> "应用 API Key（不是手机号）"
                 else -> "用户名"
             }, enabled = active)
     } else {
@@ -498,18 +522,19 @@ private fun ColumnScope.DriveForm(
     if (draft.enabled) {
         if (!microsoft && draft.kind != CloudKind.PAN115 && (account == null || account.username.isNotBlank())) {
             val secretName = when {
-                draft.kind == CloudKind.BAIDU -> "Secret Key"
+                draft.kind == CloudKind.BAIDU -> "应用 Secret Key（非账号密码）"
+                draft.kind == CloudKind.ALIPAN -> "应用 Client Secret（非账号密码）"
                 native -> "Client Secret"
                 else -> "密码或应用专用密码"
             }
-            CloudSecretInput(password, if (account == null || deviceCode) secretName else "$secretName · 留空保留原授权", active) {
+            CloudSecretInput(password, if (account == null) secretName else if (deviceCode) "$secretName · 留空使用已保存凭据" else "$secretName · 留空保留原授权", active) {
                 password = it
             }
         }
-        if (account != null && (microsoft || draft.kind == CloudKind.PAN115)) {
-            MotionTextButton(::startScan, enabled = active) { Text("重新扫码授权") }
-        } else if (account != null && deviceCode && password.isBlank()) {
-            DriveHint("重新授权时填写应用密钥，再扫码确认。只改目录可留空。")
+        if (account != null && scan) {
+            MotionTextButton(::startScan, enabled = active) { Text(if (deviceCode) "重新官方授权" else "重新扫码授权") }
+            if (deviceCode && !microsoft)
+                DriveHint("重新授权可直接使用本机已保护的应用密钥，只在密钥失效时填写新值。只改目录无需重新授权。")
         }
         AnimeTextField(draft.label, { draft = draft.copy(label = it) }, "显示名称（可选）", enabled = active,
             emptyHint = if (native) draft.kind.label else "默认使用站点域名")
@@ -545,7 +570,7 @@ private fun ColumnScope.DriveForm(
             onSaved(if (draft.enabled) "已连接并保存网盘" else "已停用网盘")
         }
     }, Modifier.fillMaxWidth(), active && ready) {
-        Text(if (needsScan) "扫码授权并保存" else if (!draft.enabled) "保存停用设置" else if (account == null) "连接并保存" else "验证并保存")
+        Text(if (needsScan && deviceCode) "开始官方授权" else if (needsScan) "扫码授权并保存" else if (!draft.enabled) "保存停用设置" else if (account == null) "连接并保存" else "验证并保存")
     }
     if (account != null) MotionTextButton({ removing = true }, enabled = active) {
         Text("移除本机账号", color = MaterialTheme.colorScheme.error)

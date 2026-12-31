@@ -7,7 +7,8 @@ import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.time.TimeSource
 
-internal fun desktopGalRunningSession(viewport: GameViewport, hostScope: CoroutineScope): GalRunningSession {
+internal fun desktopGalRunningSession(viewport: GameViewport, hostScope: CoroutineScope,
+    requestClose: suspend () -> Boolean): GalRunningSession {
     val process = viewport.process
     val started = TimeSource.Monotonic.markNow()
     val completion = CompletableDeferred<Long>()
@@ -43,7 +44,8 @@ internal fun desktopGalRunningSession(viewport: GameViewport, hostScope: Corouti
         val terminal = stoppedAt.get()
         if (terminal >= 0L) terminal else now
     }
-    return GalRunningSession(elapsed, completion, exitCode = { runCatching { process.exitValue() }.getOrNull() }) { title, release ->
+    return GalRunningSession(elapsed, completion, exitCode = { runCatching { process.exitValue() }.getOrNull() },
+        requestClose = requestClose) { title, release ->
         WindowsGameStage(viewport, title, elapsed, release)
     }
 }

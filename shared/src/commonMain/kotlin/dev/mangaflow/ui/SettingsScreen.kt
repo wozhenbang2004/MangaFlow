@@ -740,7 +740,7 @@ fun SettingsScreen(
                 Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     SettingsSection("应用", sourceBackdrop) {
                         SettingsGroup("阅读、播放与连接")
-                        SettingsLinkRow("体验策略", "${experienceModeLabel(experienceMode)} · 画质、补帧与预读", Icons.Outlined.Tune,
+                        SettingsLinkRow("体验策略", "${experienceModeLabel(experienceMode)} · 画质、预读与发现请求", Icons.Outlined.Tune,
                             inlineDetail = true) { showExperience = true }
                         SettingsLinkRow("网络与下载", networkRouteOverview(routes), Icons.Outlined.SwapVert,
                             inlineDetail = true) { showNetworkDownloads = true }
@@ -969,7 +969,7 @@ fun SettingsScreen(
             "自建网盘（高级） 已有外部服务 连接自有网盘 账号 授权 WebDAV OpenList",
             Icons.Outlined.CloudSync) { showDrives = true })
         if (animeController != null) add(DesktopSettingsLink(2, "动漫源", "来源 播放") { showAnimeSources = true })
-        add(DesktopSettingsLink(3, "体验策略", "画质 增强 模型 补帧 超分 缓冲 预读 自动 节能 流畅") { showExperience = true })
+        add(DesktopSettingsLink(3, "体验策略", "画质 增强 模型 补帧 超分 缓冲 预读 自动 节能 流畅 发现 榜单 请求 等待 并发 缓存") { showExperience = true })
         add(DesktopSettingsLink(3, "网络与下载", "线路 代理 网络 下载") { showNetworkDownloads = true })
         add(DesktopSettingsLink(3, "软件更新", "版本 安装 检查 下载 升级 发布 重新检查") { openSetting("updates") })
         add(DesktopSettingsLink(3, "自动检查与更新提醒", "通知 提醒 开关 后台检查 任务 限制 权限") { openSetting("update-options") })

@@ -1413,7 +1413,25 @@ internal fun GalgameWorkspace(
         val game = recordsById[id]?.takeIf { it.todayVisible(hiddenSources, touchGalConfigured) } ?: return@mapNotNull null
         val live = library.runningGame(id)?.takeIf { it.display != null } ?: return@mapNotNull null
         val identity = listOfNotNull(game.title, game.libraryBuildLabel()).joinToString(" · ")
-        GalWindowLink(live, identity, enabled = !working) {
+        val close = live.requestClose?.let { request ->
+            {
+                if (stageAvailable && !working && library.runningGame(id) === live &&
+                    currentRecords[id] == game && touchGalSessionChanges.value === accountRevision &&
+                    game.todayVisible(hiddenSources, touchGalConfigured)) {
+                    working = true
+                    scope.launch {
+                        try {
+                            if (request()) notify("游戏进程已退出，正在结算本次游玩与存档。")
+                            else notify("游戏进程仍在运行。可在游戏窗口保存并确认退出。")
+                        } catch (cancel: CancellationException) { throw cancel }
+                        catch (_: Exception) { notify("未能确认退出。请在游戏窗口保存并退出。") }
+                        finally { working = false }
+                    }
+                }
+                Unit
+            }
+        }
+        GalWindowLink(live, identity, enabled = !working, close = close) {
             if (stageAvailable && !working) {
                 if (library.runningGame(id) === live && currentRecords[id] == game && touchGalSessionChanges.value === accountRevision &&
                     game.todayVisible(hiddenSources, touchGalConfigured)) session.frontWindow = live.windowToken

@@ -107,7 +107,7 @@ class DesktopGameHost {
         }
         val slot = GameViewport(process, parent, port, delayed)
         sessions.add(slot)
-        val session = desktopGalRunningSession(slot, scope)
+        val session = desktopGalRunningSession(slot, scope, requestClose = { exitGame(slot) })
         // Presentation and accounting share one confirmed process exit. A failed
         // observer or window detach by itself must never authorize a save snapshot.
         session.completion.invokeOnCompletion {
@@ -298,7 +298,7 @@ internal class GameViewport(
         if (!process.isAlive) return true
         val live = window
         if (live != null && live.requestExit()) return true
-        val handle = port?.let { findUnityChild(process, it) } ?: findGameWindow(process)
+        val handle = port?.let { findUnityChild(process, it) } ?: findGameCloseWindow(process)
         return requestGameWindowClose(process, handle)
     }
 
@@ -384,7 +384,7 @@ internal fun WindowsGameStage(viewport: GameViewport, title: String, elapsed: ()
             Column(Modifier.fillMaxSize().onFocusChanged { controlsFocused = it.hasFocus }.focusGroup()) {
                 Row(Modifier.fillMaxWidth().padding(horizontal = if (compact) 4.dp else 12.dp),
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(if (compact) 2.dp else 8.dp)) {
-                    GameWindowAction(if (compact) "收起游戏，保持运行" else "收起游戏",
+                    GameWindowAction(if (compact) "收起游戏，保持运行" else "收起 · 保持运行",
                         Icons.Outlined.ExpandMore, compact, !leaving && !exiting) {
                         if (!leaving && !exiting) onRelease()
                     }
@@ -418,7 +418,7 @@ internal fun WindowsGameStage(viewport: GameViewport, title: String, elapsed: ()
                         }
                     }
                     GameWindowAction(if (exiting) "正在退出" else "退出游戏", Icons.Outlined.Close,
-                        compact = true, enabled = !leaving && !exiting) {
+                        compact = compact || !besideTitle, enabled = !leaving && !exiting) {
                         if (!leaving && !exiting) {
                             exiting = true
                             scope.launch {
@@ -446,7 +446,7 @@ internal fun WindowsGameStage(viewport: GameViewport, title: String, elapsed: ()
                                 leaving || !tooSmall && problem == null -> Row(notice, verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                     MotionBusyIndicator(Modifier.size(16.dp), color = Color.White, strokeWidth = 1.5.dp)
-                                    Text(if (leaving) "正在分离窗口" else "正在连接游戏画面",
+                                    Text(if (leaving) "正在分离窗口" else if (exiting) "等待游戏保存并退出" else "正在连接游戏画面",
                                         color = Color.White, style = MaterialTheme.typography.bodyMedium)
                                 }
                                 tooSmall -> Text("请放大窗口或切换到独立窗口。", notice,

@@ -3,6 +3,7 @@ package dev.mangaflow.galgame
 import dev.mangaflow.anime.sources.AnimeHttp
 import dev.mangaflow.net.DownloadRoutingStore
 import dev.mangaflow.platform.PlatformContext
+import dev.mangaflow.experience.ExperiencePolicyStore
 import kotlinx.coroutines.withTimeoutOrNull
 
 internal suspend fun <T : Any> withGalCatalogHttp(
@@ -12,7 +13,7 @@ internal suspend fun <T : Any> withGalCatalogHttp(
 ): T {
     val routing = DownloadRoutingStore.get(context)
     val route = routing.sourceSnapshot(sourceId)
-    return withTimeoutOrNull(15_000L) {
+    return withTimeoutOrNull(ExperiencePolicyStore.get(context).state.value.runtime.galCatalogReadSeconds.toLong() * 1_000L) {
         val http = AnimeHttp(sourceId, route)
         try {
             val result = read(http)

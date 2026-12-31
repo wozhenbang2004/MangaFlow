@@ -19,6 +19,7 @@ internal class GalRunningSession(
     val elapsedMillis: () -> Long,
     val completion: Deferred<Long>,
     val exitCode: () -> Int? = { null },
+    val requestClose: (suspend () -> Boolean)? = null,
     val display: (@Composable (title: String, onRelease: () -> Unit) -> Unit)? = null,
 ) {
     val openedAt = wallTimeMillis()
@@ -32,7 +33,8 @@ internal class GalRunningSession(
 }
 
 internal class GalWindowLink(
-    val session: GalRunningSession, val title: String, val enabled: Boolean, val resume: () -> Unit,
+    val session: GalRunningSession, val title: String, val enabled: Boolean,
+    val close: (() -> Unit)? = null, val resume: () -> Unit,
 )
 
 /** A local minute clock. It observes the process without scheduling any storage writes. */

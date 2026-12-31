@@ -39,6 +39,26 @@ class GitHubReadingCryptoTest {
     }
 
     @Test
+    fun encryptedTransportProjectionRetainsRemoteSourcesOutsideLocalScope() {
+        fun sample(actor: String, source: String): LanReadingLedger {
+            val native = "book-1"
+            val book = LanReadingBook(novelLanWorkId(source, native), "Example", source, "", novelId = native)
+            val item = LanReadingItem(LanReadingKind.NOVEL_SAVED, book.id, novelFollowed = true)
+            val snapshot = LanLibrarySnapshot(1L, mapOf(book.id to book), mapOf(item.key to item), null)
+            return LanReadingLedger(actor).capture(snapshot, setOf(source), 10L)
+        }
+        val remote = sample("a".repeat(64), "wenku8")
+        val local = sample("b".repeat(64), "copy")
+        val union = remote.merge(local, setOf("copy"))
+        val wire = LanReadingCodec.encode(union, local = false, novel = true)
+        val reopened = LanReadingCodec.decode(wire, "b".repeat(64), local = false, novel = true)
+        assertEquals(setOf("copy", "wenku8"), reopened.books.values.mapTo(mutableSetOf()) { it.sourceId })
+        assertEquals(2, reopened.records.size)
+        assertEquals(1, reopened.projection(setOf("copy")).size)
+        assertEquals(1, reopened.projection(setOf("wenku8")).size)
+    }
+
+    @Test
     fun invalidCredentialOrRepositoryNeverConstructsAClient() {
         val key = newGitHubReadingKey()
         assertFailsWith<GitHubReadingSyncFailure> { GitHubReadingSession("https://example.org/owner/repo", "token", key) }

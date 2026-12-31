@@ -122,6 +122,33 @@ internal fun findGameWindow(process: Process, delayed: Boolean = false, ready: B
     return largest
 }
 
+/** Exit does not inherit embedding's minimum size or restored-window admission rules.
+ * A maximized/minimized independent game is still a real process we can ask to exit.
+ * The target must always be a top-level window from the same launch, not a PID guessed
+ * from a title, executable name, locale helper, or unrelated descendant. */
+internal fun findGameCloseWindow(process: Process): HWND? {
+    if (!process.isAlive) return null
+    var chosen: HWND? = null
+    var best = Long.MIN_VALUE
+    User32.INSTANCE.EnumWindows({ handle, _ ->
+        if (handle.belongsTo(process) && api.GetParent(handle) == null &&
+            api.GetWindowLongW(handle, STYLE) and CHILD == 0 &&
+            api.GetWindowLongW(handle, EXTENDED_STYLE) and (TOOL_WINDOW or NO_ACTIVATE) == 0 &&
+            api.IsWindowVisible(handle) && !api.IsHungAppWindow(handle)) {
+            val client = handle.client()
+            val kind = CharArray(128)
+            val length = api.GetClassNameW(handle, kind, kind.size)
+            if (length > 0 && String(kind, 0, length) != "#32770") {
+                val area = (client?.right?.toLong() ?: 0L) * (client?.bottom?.toLong() ?: 0L)
+                val score = if (api.IsWindowEnabled(handle)) (1L shl 50) + area else area
+                if (score > best) { best = score; chosen = handle }
+            }
+        }
+        process.isAlive
+    }, null)
+    return chosen
+}
+
 internal fun restoreDelayedGame(process: Process): Boolean {
     val game = findGameWindow(process, delayed = true, ready = false) ?: return !process.isAlive
     return api.IsWindowVisible(game) || api.SetWindowPos(game, null, 0, 0, 0, 0,

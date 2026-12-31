@@ -5,6 +5,7 @@ import dev.mangaflow.platform.PlatformContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import dev.mangaflow.experience.ExperiencePolicyStore
 import kotlinx.coroutines.withTimeoutOrNull
 
 internal data class GalCatalogGroup(val id: String, val origins: List<GalOnlineGame>) {
@@ -100,6 +101,7 @@ internal suspend fun readRelatedGalSource(
     val term = keyword.trim()
     if (term.isEmpty() || term !in game.lookupNames()) return@withContext GalRelatedResults(hint = "请重新选择查询名。")
     val reason = source.queryHint(term)
+    val runtime = ExperiencePolicyStore.get(context).state.value.runtime
     val route = source.routeRevision()
     fun current() = owner === touchGalSessionChanges.value && source.routeRevision() == route
     val matches = linkedMapOf<String, GalOnlineGame>()
@@ -108,10 +110,10 @@ internal suspend fun readRelatedGalSource(
     var accessDenied = false
     var connectionIssue = false
     try {
-        val finished = withTimeoutOrNull(25_000L) {
+        val finished = withTimeoutOrNull(runtime.galIdentityBudgetSeconds.toLong() * 1_000L) {
             if (source in setOf(GalSource.NEXTMOE, GalSource.SHIONLIB) && vndb != null) {
                 val exact = try {
-                    withTimeoutOrNull(10_000L) {
+                    withTimeoutOrNull(runtime.galIdentityReadSeconds.toLong() * 1_000L) {
                         withGalSourceRequest(source, owner) {
                             if (!current()) return@withGalSourceRequest emptyList<GalOnlineGame>()
                             val work = if (source == GalSource.NEXTMOE) readGalNextMoeGame(context, vndb)
@@ -160,7 +162,7 @@ internal suspend fun readRelatedGalSource(
             if (source == GalSource.KUNGAL && (vndb != null || game.bangumiId != null) && error == null) {
                 for (candidate in matches.values.take(3)) {
                     if (game.sameGalWork(candidate)) continue
-                    val detail = withTimeoutOrNull(8_000L) {
+                    val detail = withTimeoutOrNull(runtime.galDetailReadSeconds.toLong() * 1_000L) {
                         withGalSourceRequest(source, owner) { if (current()) loadGalKungalDetail(context, candidate) else null }
                     }
                     if (detail == null || detail.stageId != candidate.stageId || detail.pageUrl != candidate.pageUrl ||

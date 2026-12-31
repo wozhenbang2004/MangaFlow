@@ -30,8 +30,8 @@ jobs:
         with:
           packages: 'platform-tools platforms;android-37.2 build-tools;36.0.0'
           log-accepted-android-sdk-licenses: false
-      - name: Compile desktop and run focused encryption regression
+      - name: Compile desktop and run focused sync and discovery regressions
         run: |
           chmod +x gradlew
           ./gradlew --no-daemon --console=plain --max-workers=2 -Pkotlin.daemon.jvmargs=-Xmx6g \
-            -PmangaRunDesktopTests=true :shared:desktopTest --tests 'dev.mangaflow.sync.GitHubReadingCryptoTest'
+            -PmangaRunDesktopTests=true :shared:desktopTest --tests 'dev.mangaflow.sync.GitHubReadingCryptoTest' --tests 'dev.mangaflow.experience.DiscoveryRuntimePreferencesTest'

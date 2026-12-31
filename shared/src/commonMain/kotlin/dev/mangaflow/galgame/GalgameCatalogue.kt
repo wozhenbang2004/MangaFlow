@@ -33,6 +33,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.mangaflow.net.DownloadRoutingStore
+import dev.mangaflow.experience.ExperiencePolicyStore
 import dev.mangaflow.platform.PlatformContext
 import dev.mangaflow.platform.monotonicTimeMillis
 import dev.mangaflow.ui.ActionMenuEntry
@@ -48,6 +49,8 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 
 /** Existing preferences contain a provider name or "all". A type is an explicit, narrower selection. */
 internal class GalCatalogScope(val enabled: List<GalSource>, val name: String) {
@@ -81,10 +84,7 @@ internal data class GalBrowseBatch(
             completedAt.filterKeys { it in current }, current, acceptedAt.filterKeys { it in current })
     }
 }
-private const val GAL_BROWSE_FRESH_MS = 5 * 60_000L
 private const val GAL_BROWSE_HISTORY = 6
-private const val GAL_RETRY_GRACE_MS = 20_000L
-private const val GAL_SLOW_MS = 3_500L
 
 internal fun GalSource.routeRevision() = when (this) {
     GalSource.AUTHOR -> "local"
@@ -103,7 +103,7 @@ internal fun rememberGalRoutes(context: PlatformContext, sources: List<GalSource
 internal class GalCatalogueMemory {
     val history = mutableStateOf(emptyMap<String, GalBrowseBatch>())
 
-    fun release(term: String?) {
+    fun release(term: String?, freshMillis: Long) {
         val now = monotonicTimeMillis()
         val emptyProfile = GalWorkProfile()
         history.value = history.value.filterKeys { it.isEmpty() || it == term }.mapValues { (_, batch) ->
@@ -114,7 +114,7 @@ internal class GalCatalogueMemory {
                 // time still bounds retention, regardless of later failures or interruptions.
                 source != GalSource.TOUCHGAL && source != GalSource.AUTHOR && !page.needsAuthorization && !page.accessDenied &&
                     ((page.deferred || page.retryAt != null) && page.games.isEmpty() ||
-                        accepted != null && now - accepted in 0L until GAL_BROWSE_FRESH_MS) &&
+                        accepted != null && now - accepted in 0L until freshMillis) &&
                     page.games.all {
                         it.synopsis.length <= 2048 && it.directFiles.isEmpty() && it.profile == emptyProfile && it.info.screenshots.isEmpty() &&
                             '?' !in it.pageUrl && '?' !in it.cover.orEmpty() && '?' !in it.artwork.orEmpty()
@@ -180,13 +180,18 @@ internal fun rememberGalCatalogue(
     recents: List<String>, highlightsBySource: Map<GalSource, List<GalOnlineGame>>,
 ): GalCatalogResults {
     val memory = catalogueScope.catalogue
+    val preferences by ExperiencePolicyStore.get(context).overrides.collectAsState()
+    val runtime = preferences.runtime
+    val freshMillis = if (preferences.contentCache.enabled && !preferences.contentCache.refreshOnOpen)
+        runtime.galDiscoveryFreshMinutes.toLong() * 60_000L else 0L
+    val latestFreshMillis by rememberUpdatedState(freshMillis)
     val currentRange by rememberUpdatedState(range)
     val visible by rememberUpdatedState(active && !drafting)
     var browseHistory by memory.history
     DisposableEffect(catalogueScope) {
         onDispose {
             val term = catalogueScope.online.term.trim()
-            memory.release(term.takeIf { it in catalogueScope.recents.value })
+            memory.release(term.takeIf { it in catalogueScope.recents.value }, latestFreshMillis)
         }
     }
     val revisions = rememberGalRoutes(context, range.enabled)
@@ -225,6 +230,9 @@ internal fun rememberGalCatalogue(
         history[queryText] = next
         browseHistory = history
     }
+    val permits = remember(catalogueScope, runtime.galDiscoveryParallelism, range.enabled.size, sourceList.size) {
+        Semaphore(runtime.galDiscoveryParallelism.takeIf { it > 0 } ?: maxOf(1, range.enabled.size, sourceList.size))
+    }
     val slow = mutableSetOf<GalSource>()
     if (active && !drafting) for (provider in sourceList) key(provider) {
         val version = revisions.getValue(provider)
@@ -239,13 +247,13 @@ internal fun rememberGalCatalogue(
                     prior?.error != null && provider.paused(catalogueScope.owner)) && provider !in last.pending)
                 return@LaunchedEffect
             val completed = last.completedAt[provider]
-            val ttl = if (last.results[provider]?.error == null) GAL_BROWSE_FRESH_MS else GAL_RETRY_GRACE_MS
+            val ttl = if (last.results[provider]?.error == null) freshMillis else runtime.galDiscoveryRetrySeconds.toLong() * 1_000L
             if (completed != null && provider !in last.pending &&
                 monotonicTimeMillis() - completed in 0L until ttl) return@LaunchedEffect
             // Missing results are already pending. Debounce actual searches, but mark an
             // offline term immediately so a network change cannot submit it during the delay.
             if (completed != null && provider !in last.pending) publishBatch(last.copy(pending = last.pending + provider))
-            if (!paused && queryText.isNotEmpty() && completed == null) delay(120)
+            if (!paused && queryText.isNotEmpty() && completed == null) delay(runtime.galSearchDebounceMillis.toLong())
             if (catalogueScope.owner !== touchGalSessionChanges.value || catalogueScope.online.composing ||
                 queryText != catalogueScope.online.term.trim() || provider.routeRevision() != version) return@LaunchedEffect
             if (paused || !provider.localCatalogue(queryText) && galOffline(context)) {
@@ -261,11 +269,14 @@ internal fun rememberGalCatalogue(
                     completedAt = current.completedAt + (provider to monotonicTimeMillis())))
                 return@LaunchedEffect
             }
-            val timer = launch { delay(GAL_SLOW_MS); delayed = true }
-            val result = try {
-                browseGalSource(context, provider, queryText, refresh = provider in last.pending, owner = catalogueScope.owner)
-            } finally {
-                timer.cancel()
+            val result = permits.withPermit {
+                currentCoroutineContext().ensureActive()
+                if (catalogueScope.owner !== touchGalSessionChanges.value || provider.routeRevision() != version ||
+                    queryText != catalogueScope.online.term.trim() || catalogueScope.online.composing) return@LaunchedEffect
+                val timer = launch { delay(runtime.galDiscoverySlowMillis.toLong()); delayed = true }
+                try {
+                    browseGalSource(context, provider, queryText, refresh = provider in last.pending, owner = catalogueScope.owner)
+                } finally { timer.cancel() }
             }
             currentCoroutineContext().ensureActive()
             if (catalogueScope.owner !== touchGalSessionChanges.value || provider.routeRevision() != version ||
