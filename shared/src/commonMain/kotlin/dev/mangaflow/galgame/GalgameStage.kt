@@ -10,6 +10,8 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
@@ -149,6 +151,7 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
@@ -171,6 +174,9 @@ import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.currentStateAsState
 import dev.mangaflow.ui.motion.rememberSceneArrival
 import dev.mangaflow.ui.motion.sceneArrival
 import dev.mangaflow.ui.destinationTabsWidth
@@ -1113,6 +1119,49 @@ internal fun GalgameStage(
                             val hovered by artInteraction.collectIsHoveredAsState()
                             var artFocused by remember { mutableStateOf(false) }
                             val canChoose = enabled && !draggingShelf && tileInput.menuId == null
+                            val posterInteraction = remember { MutableInteractionSource() }
+                            val posterHovered by posterInteraction.collectIsHoveredAsState()
+                            var posterFocused by remember { mutableStateOf(false) }
+                            var pressed by remember { mutableStateOf(false) }
+                            var lastContact by remember { mutableStateOf(0L) }
+                            val window = LocalWindowInfo.current
+                            val lifecycle = LocalLifecycleOwner.current.lifecycle
+                            val life by lifecycle.currentStateAsState()
+                            val inputs = LocalPlatformAccessibilityPreferences.current
+                            val rotation = LocalMotionEnabled.current && !inputs.touchExploration
+                            val canRotate by rememberUpdatedState(rotation && enabled && atStart && focusedGameId == null &&
+                                !draggingShelf && tileInput.menuId == null && !posterHovered && !hovered &&
+                                !posterFocused && !artFocused && !pressed &&
+                                pendingGameId == null && featuredGames.size > 1 &&
+                                life.isAtLeast(Lifecycle.State.RESUMED) && window.isWindowFocused)
+                            val latestOrder by rememberUpdatedState(featuredGames.map(GalGame::id))
+                            val latestSelect by rememberUpdatedState(onSelect)
+                            LaunchedEffect(current.id, featuredGames.map(GalGame::id), lastContact, canRotate) {
+                                if (canRotate) {
+                                    val order = latestOrder
+                                    val oldId = current.id
+                                    delay(6_000L)
+                                    if (!canRotate || latestOrder != order || !window.isWindowFocused) return@LaunchedEffect
+                                    val index = order.indexOf(oldId)
+                                    val next = order.getOrNull((index + 1) % order.size)
+                                    if (index >= 0 && next != null && latestSelect(next)) pendingGameId = next
+                                }
+                            }
+                            val observePoster = Modifier.hoverable(posterInteraction)
+                                .onFocusChanged { posterFocused = it.hasFocus }.focusGroup()
+                                .pointerInput(Unit) {
+                                    awaitEachGesture {
+                                        awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                                        pressed = true
+                                        try {
+                                            do { val event = awaitPointerEvent(PointerEventPass.Final) }
+                                            while (event.changes.any { it.pressed })
+                                        } finally {
+                                            lastContact++
+                                            pressed = false
+                                        }
+                                    }
+                                }
                             fun step(delta: Int): Boolean {
                                 if (!canChoose) return false
                                 val from = featurePositions[pendingGameId ?: current.id] ?: return false
@@ -1133,6 +1182,7 @@ internal fun GalgameStage(
                                 onClickLabel = "查看《${current.title}》详情",
                             ) { selectedAction(openDetails) }.motionPress(artInteraction,
                                 enabled = enabled && !draggingShelf, pressedScale = .993f)
+                            Column(Modifier.fillMaxWidth().then(observePoster)) {
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(frame.gap * .6f)) {
                                 GalDiscoveryHero(current, tileInput.card(current.id)?.images, frame, heroHeight, Modifier.weight(1f),
                                     art = { placement, tone ->
@@ -1150,10 +1200,8 @@ internal fun GalgameStage(
                             }
                             if (featuredGames.size > 1 && !indexAtSide) {
                                 BoxWithConstraints(Modifier.fillMaxWidth().padding(top = 6.dp), contentAlignment = Alignment.Center) {
-                                    val steps = platformKind == PlatformKind.DESKTOP && maxWidth >= 450.dp
-                                    // Allocate an integer number of complete targets in physical pixels. Pager
-                                    // padding and page spacing round independently at fractional display scales.
-                                    val room = constraints.maxWidth - if (steps) with(density) { 48.dp.roundToPx() * 2 } else 0
+                                    // Keep the artwork strip free of manual arrow controls; its tiles, swipe and keyboard still select entries.
+                                    val room = constraints.maxWidth
                                     val gap = with(density) { 6.dp.roundToPx() }
                                     val minimum = with(density) { 48.dp.roundToPx() }.coerceAtLeast(1)
                                     val cells = ((room + gap) / (minimum + gap)).coerceIn(1, featuredGames.size)
@@ -1163,17 +1211,14 @@ internal fun GalgameStage(
                                     val bandWidth = with(density) { (pixels * cells + gap * (cells - 1)).toDp() }
                                     val bandHeight = minOf(coverStrip, (cellWidth * .80f).coerceAtLeast(48.dp))
                                     Row(verticalAlignment = Alignment.CenterVertically) {
-                                        if (steps) GalStageStep(previous = true, rtl = direction == LayoutDirection.Rtl,
-                                            enabled = canChoose && featuredIndex > 0) { step(-1) }
                                         GalCoverShelf(featuredGames, current.id, featuredIndex, bandHeight, 0.dp, short = true,
                                             compactLandscape = true, wideTiles = true, enabled = enabled,
                                             tileInput = tileInput, onSelect = selectGame, onKeyboardFocus = recordFocus,
                                             onDragChanged = { draggingShelf = it }, onDetails = openDetails,
                                             modifier = Modifier.width(bandWidth), cellWidth = cellWidth)
-                                        if (steps) GalStageStep(previous = false, rtl = direction == LayoutDirection.Rtl,
-                                            enabled = canChoose && featuredIndex in 0 until featuredGames.lastIndex) { step(1) }
                                     }
                                 }
+                            }
                             }
                         })
                         GalGameGrid(remaining, current.id, if (poster == null) currentIndex else 0,

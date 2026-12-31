@@ -301,7 +301,6 @@ fun LibraryScreen(
         showCollections = true
     }
     var showStats by rememberSaveable { mutableStateOf(false) }
-    var resumeRotationPaused by rememberSaveable(adultProfile) { mutableStateOf(false) }
     var desktopResumeLead by rememberSaveable(adultProfile) { mutableStateOf<String?>(null) }
     var libraryActionsOpen by remember { mutableStateOf(false) }
     var libraryActionsPresent by remember { mutableStateOf(false) }
@@ -970,8 +969,6 @@ fun LibraryScreen(
                                         onAll = { onCancelOpen(); showHistory = true },
                                         onContinue = onContinue,
                                         onHistory = { onCancelOpen(); chapterHistoryManga = it },
-                                        rotationPaused = resumeRotationPaused,
-                                        onRotationPaused = { resumeRotationPaused = it },
                                         rotationViewportReady = rotationViewportReady)
                                 } else Column(Modifier.fillMaxWidth().padding(bottom = 8.dp).sceneArrival(scene, 1)) {
                                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -989,8 +986,6 @@ fun LibraryScreen(
                                         rotation = if (windowsPlatform && !adultProfile) DesktopResumeRotation(
                                             selectedKey = { desktopResumeLead },
                                             onSelect = { desktopResumeLead = it },
-                                            paused = { resumeRotationPaused },
-                                            onPaused = { resumeRotationPaused = it },
                                             viewportReady = rotationViewportReady) else null)
                                     else ContinueRow(recent.first(), repository, prominent = true,
                                         onContinue = { if (active) onContinue(it) },

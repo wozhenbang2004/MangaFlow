@@ -124,7 +124,7 @@ internal fun DesktopResumeShelf(
                                 sharedPlacement = "shelf-lead", onHistory = { onHistory(latest.manga) })
                         }
                     }
-                    if (controls != null) DesktopResumeNavigation(controls, active)
+                    if (controls != null) DesktopResumeNavigation(controls)
                 }
             }
             if (recent.size > 1) Column(Modifier.width(secondaryWidth).align(columnAlignment),

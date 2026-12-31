@@ -41,6 +41,7 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
@@ -180,15 +181,13 @@ private data class ResumeCarouselReceipt(val index: Int, val key: String, val co
 internal fun PhoneResumeShelf(
     recent: List<ReadingProgress>, repository: MangaRepository, active: Boolean, onAll: () -> Unit,
     onContinue: (ReadingProgress) -> Unit, onHistory: (Manga) -> Unit,
-    rotationPaused: Boolean, onRotationPaused: (Boolean) -> Unit, rotationViewportReady: () -> Boolean,
+    rotationViewportReady: () -> Boolean,
     onDetails: (Manga) -> Unit,
 ) {
     if (recent.isEmpty()) return
     val records = remember(recent) { recent.map(ReadingProgress::historyBookKey) }
     // Keep the pager so its stable page keys can carry the visible work across list updates.
     val pager = rememberPagerState { recent.size }
-    // Cancel pending next-page animations when their target index belongs to the old list.
-    val scope = key(records) { rememberCoroutineScope() }
     val motion = LocalMotionEnabled.current
     val touchExploration = LocalTouchExplorationEnabled.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -196,7 +195,7 @@ internal fun PhoneResumeShelf(
     val window = LocalWindowInfo.current
     val input = LocalInputModeManager.current
     val showRotation = recent.size > 1 && motion && !touchExploration
-    val rotationEnabled by rememberUpdatedState(active && showRotation && !rotationPaused)
+    val rotationEnabled by rememberUpdatedState(active && showRotation)
     val latestViewport by rememberUpdatedState(rotationViewportReady)
     val latestRecords by rememberUpdatedState(records)
     var touched by remember { mutableStateOf(false) }
@@ -261,52 +260,16 @@ internal fun PhoneResumeShelf(
         BoxWithConstraints(Modifier.fillMaxWidth()) {
             val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
             val compact = maxWidth < 312.dp * scale
-            val separateControls = recent.size > 1 && maxWidth <
-                88.dp * scale + (if (showRotation) 156.dp else 104.dp)
-            val controls: @Composable () -> Unit = {
-                if (recent.size > 1) {
-                    if (showRotation) {
-                        val action = if (rotationPaused) "开启继续阅读自动轮换" else "暂停继续阅读自动轮换"
-                        MotionIconButton(onClick = {
-                            contact++
-                            onRotationPaused(!rotationPaused)
-                        }, enabled = active, modifier = Modifier.size(48.dp), tooltip = action) {
-                            Icon(if (rotationPaused) Icons.Outlined.PlayArrow else Icons.Outlined.Pause,
-                                action, Modifier.size(18.dp))
-                        }
-                    }
-                    val index = pager.settledPage.coerceIn(recent.indices)
-                    val next = (index + 1) % recent.size
-                    val label = "第 ${index + 1} 部，共 ${recent.size} 部。切换到${recent[next].manga.title}"
-                    MotionTextButton(onClick = {
-                        val previousAutoMove = automaticMove
-                        if (active && (!pager.isScrollInProgress || previousAutoMove != null)) {
-                            contact++
-                            previousAutoMove?.cancel()
-                            scope.launch {
-                                previousAutoMove?.join()
-                                if (motion) pager.animateScrollToPage(next, animationSpec =
-                                    spring(MangaMotion.GestureDamping, MangaMotion.GestureStiffness))
-                                else pager.scrollToPage(next)
-                            }
-                        }
-                    }, enabled = active, modifier = Modifier.heightIn(min = 48.dp).widthIn(min = 48.dp)
-                        .semantics(mergeDescendants = true) {
-                        contentDescription = label
-                    }, contentPadding = PaddingValues(horizontal = 6.dp)) {
-                        if (!compact || separateControls) MotionSwap(index, scaleContent = false) { shown ->
-                            Text(mangaNumberText("${shown + 1}/${recent.size}"), style = mangaMetricValueStyle())
-                        }
-                        Icon(Icons.Outlined.SkipNext, null, Modifier.padding(start = 3.dp).size(18.dp))
-                    }
-                }
-            }
             Column(Modifier.fillMaxWidth()) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text("继续阅读", Modifier.weight(1f).semantics { heading() }, style = browseTitleStyle(20.sp, 26.sp),
                         maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    if (!separateControls) controls()
+                    if (recent.size > 1 && !compact) {
+                        val index = pager.settledPage.coerceIn(recent.indices)
+                        Text(mangaNumberText("${index + 1}/${recent.size}"), style = mangaMetricValueStyle(),
+                            modifier = Modifier.semantics { stateDescription = "第 ${index + 1} 部，共 ${recent.size} 部" })
+                    }
                     if (compact) MotionIconButton(onClick = onAll, enabled = active, modifier = Modifier.size(48.dp),
                         tooltip = "全部阅读记录") {
                         Icon(Icons.Outlined.History, "全部阅读记录", Modifier.size(20.dp))
@@ -315,8 +278,6 @@ internal fun PhoneResumeShelf(
                         Icon(Icons.AutoMirrored.Outlined.ArrowForward, null, Modifier.padding(start = 5.dp).size(15.dp))
                     }
                 }
-                if (separateControls) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
-                    verticalAlignment = Alignment.CenterVertically) { controls() }
             }
         }
         HorizontalPager(state = pager, modifier = Modifier.fillMaxWidth(), pageSpacing = 14.dp,

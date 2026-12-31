@@ -48,15 +48,12 @@ import kotlinx.coroutines.flow.collectLatest
 internal class DesktopResumeRotation(
     val selectedKey: () -> String?,
     val onSelect: (String) -> Unit,
-    val paused: () -> Boolean,
-    val onPaused: (Boolean) -> Unit,
     val viewportReady: () -> Boolean,
 )
 
 internal class DesktopResumeControls(
     val index: Int, val count: Int, val modifier: Modifier,
-    val allowAuto: Boolean, val paused: Boolean, val next: () -> Unit,
-    val togglePause: () -> Unit, val menuPresence: (Any, Boolean) -> Unit,
+    val menuPresence: (Any, Boolean) -> Unit,
 )
 
 private data class DesktopResumeReceipt(val owner: String, val contact: Long)
@@ -81,12 +78,11 @@ internal fun rememberDesktopResumeControls(
     var menus by remember { mutableStateOf(emptySet<Any>()) }
     val selectedKey = rotation.selectedKey()
     val index = keys.indexOfFirst { it == selectedKey }.coerceAtLeast(0)
-    val paused = rotation.paused()
 
     // Resolve the actual current work again after the delay, not a former position in the list.
     LaunchedEffect(keys, window, lifecycle) {
         fun receipt(): DesktopResumeReceipt? {
-            if (currentKeys != keys || !latestActive || !eligible || currentRotation.paused() || hovered || focused || pressed ||
+            if (currentKeys != keys || !latestActive || !eligible || hovered || focused || pressed ||
                 menus.isNotEmpty() || !window.isWindowFocused || !lifecycleState.isAtLeast(Lifecycle.State.RESUMED) ||
                 !currentRotation.viewportReady()) return null
             val owner = keys.firstOrNull { it == currentRotation.selectedKey() } ?: keys.first()
@@ -122,20 +118,7 @@ internal fun rememberDesktopResumeControls(
                 }
             }
         }
-    return DesktopResumeControls(index, keys.size, modifier, allowAuto, paused, next = {
-        val latest = currentKeys
-        val key = currentRotation.selectedKey()
-        val selected = latest.indexOfFirst { it == key }.coerceAtLeast(0)
-        if (latestActive && latest.size > 1) {
-            contact++
-            currentRotation.onSelect(latest[(selected + 1) % latest.size])
-        }
-    }, togglePause = {
-        if (latestActive && eligible) {
-            contact++
-            currentRotation.onPaused(!currentRotation.paused())
-        }
-    }, menuPresence = { owner, shown ->
+    return DesktopResumeControls(index, keys.size, modifier, menuPresence = { owner, shown ->
         if ((owner in menus) != shown) {
             menus = if (shown) menus + owner else menus - owner
             contact++
@@ -160,22 +143,9 @@ internal fun DesktopResumeContext(
 }
 
 @Composable
-internal fun DesktopResumeNavigation(controls: DesktopResumeControls, active: Boolean) {
+internal fun DesktopResumeNavigation(controls: DesktopResumeControls) {
     val label = "预览 ${controls.index + 1} / ${controls.count}"
-    Row(Modifier.padding(top = 4.dp),
-        horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text(mangaNumberText("${controls.index + 1} / ${controls.count}"),
-            Modifier.padding(horizontal = 4.dp).semantics { stateDescription = label },
-            style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        if (controls.allowAuto) {
-            val action = if (controls.paused) "开启继续阅读自动轮换" else "暂停继续阅读自动轮换"
-            MotionIconButton(onClick = controls.togglePause, enabled = active, modifier = Modifier.size(44.dp),
-                tooltip = action) {
-                Icon(if (controls.paused) Icons.Outlined.PlayArrow else Icons.Outlined.Pause, action, Modifier.size(17.dp))
-            }
-        }
-        MotionIconButton(onClick = controls.next, enabled = active, modifier = Modifier.size(44.dp), tooltip = "下一部最近阅读") {
-            Icon(Icons.AutoMirrored.Outlined.ArrowForward, "下一部最近阅读", Modifier.size(17.dp))
-        }
-    }
+    Text(mangaNumberText("${controls.index + 1} / ${controls.count}"),
+        Modifier.padding(start = 4.dp, top = 4.dp).semantics { stateDescription = label },
+        style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
 }

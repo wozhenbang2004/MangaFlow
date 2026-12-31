@@ -1,0 +1,49 @@
+package dev.mangaflow.sync
+
+import kotlin.test.Test
+import kotlin.test.assertContentEquals
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertNotEquals
+import kotlin.test.assertTrue
+
+class GitHubReadingCryptoTest {
+    @Test
+    fun authenticatedEncryptionRoundTripsWithFreshNonce() {
+        val key = newGitHubReadingKey()
+        val aad = "Kayo:reading:v1:1234:kayo-reading/ledger-v1.bin".encodeToByteArray()
+        val record = """{"format":"kayo-github-reading-v1","manga":"example reading record"}""".encodeToByteArray()
+        val first = sealGitHubReading(key, aad, record)
+        val second = sealGitHubReading(key, aad, record)
+        assertEquals(43, key.length)
+        assertFalse(first.contentEquals(second))
+        assertFalse(first.decodeToString().contains("example reading record"))
+        assertContentEquals(record, openGitHubReading(key, aad, first))
+        assertContentEquals(record, openGitHubReading(key, aad, second))
+    }
+
+    @Test
+    fun wrongKeyTamperingAndDifferentRepositoryFailClosed() {
+        val key = newGitHubReadingKey()
+        val aad = "repository:123".encodeToByteArray()
+        val bytes = sealGitHubReading(key, aad, "private record".encodeToByteArray())
+        val otherKey = newGitHubReadingKey()
+        assertNotEquals(key, otherKey)
+        assertFailsWith<GitHubReadingSyncFailure> { openGitHubReading(otherKey, aad, bytes) }
+        assertFailsWith<GitHubReadingSyncFailure> { openGitHubReading(key, "repository:456".encodeToByteArray(), bytes) }
+        val changed = bytes.copyOf().also { it[it.lastIndex] = (it.last().toInt() xor 1).toByte() }
+        assertFailsWith<GitHubReadingSyncFailure> { openGitHubReading(key, aad, changed) }
+        assertFailsWith<GitHubReadingSyncFailure> { openGitHubReading(key, aad, "ordinary file".encodeToByteArray()) }
+        assertFailsWith<GitHubReadingSyncFailure> { sealGitHubReading("invalid", aad, bytes) }
+    }
+
+    @Test
+    fun invalidCredentialOrRepositoryNeverConstructsAClient() {
+        val key = newGitHubReadingKey()
+        assertFailsWith<GitHubReadingSyncFailure> { GitHubReadingSession("https://example.org/owner/repo", "token", key) }
+        assertFailsWith<GitHubReadingSyncFailure> { GitHubReadingSession("owner/repo", "token", "invalid") }
+        assertFailsWith<GitHubReadingSyncFailure> { GitHubReadingSession("owner/repo", "token\nheader", key) }
+        assertTrue(githubReadingSyncAvailable)
+    }
+}

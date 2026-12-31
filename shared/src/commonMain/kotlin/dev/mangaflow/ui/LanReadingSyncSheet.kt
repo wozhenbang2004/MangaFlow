@@ -7,6 +7,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Check
@@ -19,6 +20,7 @@ import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -28,6 +30,9 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -37,6 +42,9 @@ import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.formatInstantMillis
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.sync.LanBackgroundReceiveSetting
+import dev.mangaflow.sync.GitHubReadingSyncFailure
+import dev.mangaflow.sync.githubReadingSyncAvailable
+import dev.mangaflow.sync.newGitHubReadingKey
 import dev.mangaflow.sync.LanReadingConflict
 import dev.mangaflow.sync.LanReadingChoice
 import dev.mangaflow.sync.LanReadingRecord
@@ -51,6 +59,9 @@ import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionDialog
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTextButton
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -126,6 +137,8 @@ internal fun LanReadingSyncSheet(controller: LanReadingSyncController, reviewFir
     val colors = MaterialTheme.colorScheme
     val desktop = platformKind == PlatformKind.DESKTOP
     var showScope by remember { mutableStateOf(false) }
+    val github = remember { GitHubReadingEditor() }
+    val githubScope = rememberCoroutineScope()
     var showConflicts by remember { mutableStateOf(reviewFirst) }
     val pairing = state.pairing
     val hasReview = state.conflicts.isNotEmpty() && pairing == null
@@ -298,6 +311,9 @@ internal fun LanReadingSyncSheet(controller: LanReadingSyncController, reviewFir
                             }
                         } else MotionTextButton(onClick = { removing = true }) { Text("移除配对") }
                     }
+                }
+                if (!reviewing && pairing == null && githubReadingSyncAvailable) item(key = "github-private") {
+                    GitHubReadingPanel(controller, state, github, githubScope, accepting)
                 }
                 if (!reviewing && pairing == null) item(key = "options") {
                     val scope = if (state.animeEnabled) "漫画、小说与番剧" else "漫画与小说"
@@ -486,6 +502,91 @@ private fun LanConflictReview(
                     else -> "确认采用"
                 })
             }
+        }
+    }
+}
+
+private class GitHubReadingEditor {
+    var expanded by mutableStateOf(false)
+    var repository by mutableStateOf("")
+    var token by mutableStateOf("")
+    var key by mutableStateOf("")
+    var revealKey by mutableStateOf(false)
+    var busy by mutableStateOf(false)
+    var message by mutableStateOf<String?>(null)
+    var failed by mutableStateOf(false)
+}
+
+@Composable
+private fun GitHubReadingPanel(controller: LanReadingSyncController, state: LanReadingSyncState,
+    editor: GitHubReadingEditor, scope: CoroutineScope, accepting: () -> Boolean) {
+    SettingsDisclosure("GitHub 加密同步", "可选公网 · 手动合并", Icons.Outlined.Link, editor.expanded,
+        { if (!editor.busy && accepting()) editor.expanded = !editor.expanded }) {
+        val colors = MaterialTheme.colorScheme
+        val editable = !editor.busy
+        val opener = androidx.compose.ui.platform.LocalUriHandler.current
+        Text("使用自己已初始化的专用私有仓库，跨网络合并普通漫画和轻小说阅读记录；番剧范围可下方选择。应用仅发送加密记录，账号、播放地址、离线文件及源配置保留在本机。",
+            style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+        Text("GitHub 令牌只用于官方 API 身份验证。请创建仅限该仓库、Contents 读写权限的细粒度令牌。先在第一台设备生成密钥，安全保存，并在其他设备输入完全相同的密钥。关闭窗口后输入会清除。",
+            style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+        MotionTextButton(onClick = {
+            if (accepting()) runCatching { opener.openUri("https://github.com/settings/personal-access-tokens/new") }
+        }, enabled = editable) { Text("打开 GitHub 官方令牌设置") }
+        OutlinedTextField(editor.repository, { editor.repository = it; editor.message = null },
+            label = { Text("私有仓库 owner/repo") }, modifier = Modifier.fillMaxWidth(), singleLine = true, enabled = editable)
+        OutlinedTextField(editor.token, { editor.token = it; editor.message = null },
+            label = { Text("GitHub 访问令牌") }, modifier = Modifier.fillMaxWidth(), singleLine = true, enabled = editable,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password), visualTransformation = PasswordVisualTransformation())
+        OutlinedTextField(editor.key, { editor.key = it; editor.message = null },
+            label = { Text("加密密钥") }, modifier = Modifier.fillMaxWidth(), singleLine = true, enabled = editable,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+            visualTransformation = if (editor.revealKey) VisualTransformation.None else PasswordVisualTransformation())
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            MotionTextButton(onClick = {
+                if (accepting() && editable) {
+                    editor.key = newGitHubReadingKey()
+                    editor.revealKey = true
+                    editor.message = "已生成新密钥，仅用于尚未同步的仓库。已有远端记录必须输入原密钥。"
+                    editor.failed = false
+                }
+            }, enabled = editable && editor.key.isBlank()) { Text("生成新密钥") }
+            MotionTextButton(onClick = { editor.revealKey = !editor.revealKey }, enabled = editable) {
+                Text(if (editor.revealKey) "隐藏密钥" else "显示密钥")
+            }
+        }
+        SettingsToggle("一起同步番剧与网盘选片偏好", state.animeEnabled, Icons.Outlined.Link,
+            enabled = editable && state.supported, onCheckedChange = controller::setAnimeEnabled)
+        Text("此范围同时适用于局域网；关闭番剧同步不会清除远端已有番剧记录。",
+            style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+        MotionButton(onClick = {
+            if (!accepting() || editor.busy || editor.repository.isBlank() || editor.token.isBlank() || editor.key.isBlank())
+                return@MotionButton
+            val repository = editor.repository.trim()
+            val token = editor.token.trim()
+            val key = editor.key.trim()
+            editor.busy = true
+            editor.message = null
+            editor.revealKey = false
+            scope.launch {
+                try {
+                    editor.message = controller.synchronizePrivateGitHub(repository, token, key)
+                    editor.failed = false
+                } catch (cancel: CancellationException) { throw cancel }
+                catch (failure: GitHubReadingSyncFailure) {
+                    editor.message = failure.message
+                    editor.failed = true
+                } catch (_: Exception) {
+                    editor.message = "同步未完成，请重新核对网络和私有仓库设置。"
+                    editor.failed = true
+                } finally { editor.busy = false }
+            }
+        }, modifier = Modifier.fillMaxWidth(),
+            enabled = editable && editor.repository.isNotBlank() && editor.token.isNotBlank() && editor.key.isNotBlank()) {
+            Text(if (editor.busy) "正在读取与合并…" else "读取并双向合并加密记录")
+        }
+        editor.message?.let { text ->
+            Text(text, style = MaterialTheme.typography.bodySmall,
+                color = if (editor.failed) colors.error else colors.onSurfaceVariant)
         }
     }
 }

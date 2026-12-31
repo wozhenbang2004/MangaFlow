@@ -3,6 +3,7 @@ package dev.mangaflow.sync
 import dev.mangaflow.anime.AnimeLibraryStore
 import dev.mangaflow.data.SourceKeys
 import dev.mangaflow.data.sourceDisplayName
+import dev.mangaflow.json.JSONObject
 import dev.mangaflow.novel.NovelLibraryStore
 import dev.mangaflow.platform.PlatformContext
 import dev.mangaflow.platform.applicationContext
@@ -17,6 +18,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -556,6 +560,88 @@ internal class LanReadingSyncController(
                 LanReadingFrame(true, randomUuid(), novelSources, lanReadingDigest(it), null, ledger = it)
             }
             LanReadingDocument(attachReadingFrame(mangaWire, LanSection.NOVEL, bundle), ::current)
+        }
+
+    /** The cloud transport shares the same durable local ledger and conflict reviewer as LAN.
+     * It does not need local discovery, a LAN pairing, or any source account credential. */
+    internal suspend fun synchronizePrivateGitHub(repository: String, token: String, key: String): String =
+        withContext(Dispatchers.IO) {
+            if (!githubReadingSyncAvailable) throw GitHubReadingSyncFailure("此平台暂不支持 GitHub 加密同步。")
+            val session = GitHubReadingSession(repository, token, key)
+            try {
+                // Do not hold the LAN transaction lock while connecting to GitHub.
+                val remote = session.read()
+                transactions.withLock {
+                    val caller = currentCoroutineContext()[Job]
+                    val ticket = generation.value
+                    val mangaSources = currentSources()
+                    val novelSources = currentNovelSources()
+                    val includeAnime = _state.value.animeEnabled
+                    fun current() = caller?.isActive != false && ready.value && generation.value == ticket &&
+                        mangaSources == currentSources() && novelSources == currentNovelSources() &&
+                        includeAnime == _state.value.animeEnabled
+                    if (!current()) throw GitHubReadingSyncFailure("阅读同步尚未初始化，请稍后重试。")
+                    val document = remote.payload?.let { raw ->
+                        try {
+                            JSONObject(raw).apply {
+                                require(getString("format") == "kayo-github-reading-v1" &&
+                                    getString("manga").isNotBlank() && getString("novel").isNotBlank())
+                            }
+                        } catch (_: Exception) {
+                            throw GitHubReadingSyncFailure("远端阅读记录格式无法识别，不会覆盖现有文件。")
+                        }
+                    }
+                    // Decode all supplied sections before applying any of them. Never accept
+                    // arbitrary preference exports; this wire format has no account or token fields.
+                    fun incoming(name: String, novel: Boolean = false, animeDomain: Boolean = false): LanReadingLedger? =
+                        document?.optString(name)?.takeIf { it.isNotBlank() }?.let { wire ->
+                            try { LanReadingCodec.decode(wire, ownId, local = false, novel = novel, anime = animeDomain) }
+                            catch (_: Exception) {
+                                throw GitHubReadingSyncFailure("远端阅读记录校验失败，不会覆盖现有文件。")
+                            }
+                        }
+                    val remoteManga = incoming("manga")
+                    val remoteNovel = incoming("novel", novel = true)
+                    val remoteAnime = incoming("anime", animeDomain = true)
+                    novels.awaitLoaded()
+                    if (novels.state.value.readUnavailable)
+                        throw GitHubReadingSyncFailure("本机轻小说书架暂不可读写，请先恢复本机记录。")
+                    if (includeAnime) {
+                        anime.awaitLoaded()
+                        if (anime.state.value.readUnavailable)
+                            throw GitHubReadingSyncFailure("本机番剧书架暂不可读写，请先恢复本机记录。")
+                    }
+                    if (!current()) throw GitHubReadingSyncFailure("同步范围已变化，请重试。")
+                    val result = JSONObject().put("format", "kayo-github-reading-v1")
+                    suspend fun mergeSection(name: String, original: LanReadingLedger?, sources: Set<String>,
+                        novel: Boolean = false, animeDomain: Boolean = false) {
+                        val merged = commitLedger(sources, original, null, novel, ::current, animeDomain)
+                        val localWire = LanReadingCodec.encode(merged, local = false, sources = sources,
+                            novel = novel, anime = animeDomain)
+                        val localProjection = LanReadingCodec.decode(localWire, ownId, local = false,
+                            novel = novel, anime = animeDomain)
+                        // A device can have fewer active sources than its peers. Keep excluded
+                        // remote candidates and tombstones in the encrypted file, but never apply
+                        // or introduce excluded local records. Otherwise a mobile device could
+                        // erase a desktop-only source on its next upload.
+                        val union = original?.merge(localProjection, sources) ?: localProjection
+                        result.put(name, LanReadingCodec.encode(union, local = false, novel = novel, anime = animeDomain))
+                    }
+                    mergeSection("manga", remoteManga, mangaSources)
+                    mergeSection("novel", remoteNovel, novelSources, novel = true)
+                    if (includeAnime) mergeSection("anime", remoteAnime, animeLanSources, animeDomain = true)
+                    else if (remoteAnime != null) result.put("anime", LanReadingCodec.encode(remoteAnime, local = false, anime = true))
+                    val payload = result.toString()
+                    if (!current()) throw GitHubReadingSyncFailure("同步范围已变化，未向 GitHub 写入，请重试。")
+                    if (payload != remote.payload) session.write(payload, remote, ::current)
+                    if (payload == remote.payload) "已与 GitHub 加密记录对齐，远端无需写入。"
+                    else "GitHub 已确认加密同步提交。本机待确认的阅读冲突可在同一窗口处理。"
+                }
+            } catch (failure: CancellationException) { throw failure }
+            catch (failure: GitHubReadingSyncFailure) { throw failure }
+            catch (_: Exception) {
+                throw GitHubReadingSyncFailure("同步未能完整确认；本机已合并的阅读记录仍然保留，请再次同步。")
+            } finally { session.close() }
         }
 
     private suspend fun commitLedger(
