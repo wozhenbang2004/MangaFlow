@@ -5,6 +5,8 @@ import com.sun.jna.Native
 import com.sun.jna.Pointer
 import com.sun.jna.platform.win32.User32
 import com.sun.jna.platform.win32.WinDef.HWND
+import com.sun.jna.platform.win32.WinDef.WPARAM
+import com.sun.jna.platform.win32.WinDef.LPARAM
 import com.sun.jna.platform.win32.WinDef.POINT
 import com.sun.jna.platform.win32.WinDef.RECT
 import com.sun.jna.ptr.IntByReference
@@ -33,6 +35,7 @@ private const val ASYNC = 0x4000
 
 private interface GameWindowApi : StdCallLibrary {
     fun GetWindowThreadProcessId(window: HWND, pid: IntByReference): Int
+    fun PostMessageW(window: HWND, message: Int, wParam: WPARAM, lParam: LPARAM): Boolean
     fun GetWindowLongW(window: HWND, key: Int): Int
     fun SetWindowLongW(window: HWND, key: Int, style: Int): Int
     fun GetWindowLongPtrW(window: HWND, key: Int): Pointer?
@@ -62,6 +65,12 @@ private fun HWND.belongsTo(process: Process): Boolean {
     val pid = IntByReference()
     return api.GetWindowThreadProcessId(this, pid) != 0 && pid.value.toUInt().toLong() == process.pid()
 }
+
+/** Ask only the window owned by this exact launch receipt to close. WM_CLOSE lets the
+ * game process its normal save/exit dialog instead of terminating it from the launcher. */
+internal fun requestGameWindowClose(process: Process, window: HWND?): Boolean =
+    !process.isAlive || window != null && window.belongsTo(process) &&
+        api.PostMessageW(window, 0x0010, WPARAM(0L), LPARAM(0L))
 
 private fun HWND.client(): RECT? = RECT().takeIf { api.GetClientRect(this, it) && it.right > 0 && it.bottom > 0 }
 
@@ -176,6 +185,8 @@ internal class WindowsGameWindow(
             throw failure
         }
     }
+
+    fun requestExit(): Boolean = requestGameWindowClose(process, game)
 
     fun replaced(): Boolean {
         if (!changed || !game.belongsTo(process) || !attached()) return true

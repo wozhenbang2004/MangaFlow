@@ -49,7 +49,6 @@ import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.paneTitle
-import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.ArrowForward
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTabContent
@@ -77,8 +76,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.draw.clip
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Pause
-import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.StarOutline
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -252,6 +249,12 @@ internal fun FeaturedCarousel(manga: List<Manga>, repository: MangaRepository, v
         val scope = rememberCoroutineScope()
         val feedback = rememberFeelFeedback()
         val dragged by state.interactionSource.collectIsDraggedAsState()
+        val touchExploration = LocalTouchExplorationEnabled.current
+        val windowFocused = LocalWindowInfo.current.isWindowFocused
+        val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
+        val keyboard = LocalInputModeManager.current.inputMode == InputMode.Keyboard
+        var inViewport by remember { mutableStateOf(false) }
+        var hasFocus by remember { mutableStateOf(false) }
         LaunchedEffect(state, visible, manga) {
             if (!visible) return@LaunchedEffect
             var dragOrigin: Int? = null
@@ -283,6 +286,30 @@ internal fun FeaturedCarousel(manga: List<Manga>, repository: MangaRepository, v
             extracted.keys.toList().forEach { if (it !in keys) extracted.remove(it) }
         }
         val currentCoverReady = covers.getOrNull(state.currentPage)?.cacheKey?.let { readyCovers[it] } == true
+        val settledPage = state.settledPage.coerceIn(manga.indices)
+        val rotating = visible && inViewport && motion && !touchExploration && windowFocused &&
+            lifecycle.isAtLeast(Lifecycle.State.RESUMED) && manga.size > 1 &&
+            !dragged && !(hasFocus && keyboard)
+        LaunchedEffect(state, rotating, settledPage, manga.map { it.id }, covers.map { it.cacheKey }, repository) {
+            if (!rotating) return@LaunchedEffect
+            while (true) {
+                snapshotFlow { !state.isScrollInProgress }.first { it }
+                delay(6_000L)
+                val next = (settledPage + 1) % manga.size
+                val cacheKey = covers[next].cacheKey
+                if (readyCovers[cacheKey] != true) withTimeoutOrNull(1_500L) {
+                    snapshotFlow { readyCovers[cacheKey] == true }.first { it }
+                }
+                // The same page must still be the user's selected page after preparation.
+                // Slow or missing artwork does not permanently suppress its recommendation.
+                if (state.settledPage != settledPage) return@LaunchedEffect
+                if (state.isScrollInProgress) continue
+                if (next == settledPage + 1) state.animateScrollToPage(next,
+                    animationSpec = spring(MangaMotion.GestureDamping, MangaMotion.GestureStiffness))
+                else state.scrollToPage(next)
+                break
+            }
+        }
         val fallback = MaterialTheme.colorScheme.surfaceVariant
         val colors = manga.mapIndexed { index, entry ->
             val cacheKey = covers[index].cacheKey
@@ -314,6 +341,10 @@ internal fun FeaturedCarousel(manga: List<Manga>, repository: MangaRepository, v
                 flingBehavior = fling, userScrollEnabled = visible,
                 key = pages.pageKey,
                 modifier = Modifier.fillMaxWidth().height(itemHeight + 14.dp)
+                    .onGloballyPositioned { coordinates ->
+                        inViewport = coordinates.size.height > 0 &&
+                            coordinates.boundsInWindow().height >= coordinates.size.height * .5f
+                    }.onFocusChanged { hasFocus = it.hasFocus }.focusGroup()
                     .semantics { stateDescription = "推荐 ${state.settledPage.coerceIn(manga.indices) + 1} / ${manga.size}" }) { index ->
                 val item = pages.itemAt(index, manga) ?: return@HorizontalPager
                 val emphasis = { (1f - abs(index - position.value)).coerceIn(0f, 1f) }
@@ -394,14 +425,18 @@ private fun DesktopFeaturedRecommendations(
     var focused by remember { mutableStateOf(false) }
     var dragging by remember { mutableStateOf(false) }
     var inViewport by remember { mutableStateOf(false) }
-    var paused by rememberSaveable { mutableStateOf(false) }
+    val openMenus = remember { mutableStateMapOf<String, Boolean>() }
+    fun noteMenu(owner: String, present: Boolean) {
+        if (present) openMenus[owner] = true else openMenus.remove(owner)
+    }
     var selectedId by rememberSaveable { mutableStateOf<String?>(null) }
     val index = manga.indexOfFirst { it.id == selectedId }.coerceAtLeast(0)
     val lead = manga.getOrNull(index)
-    val canPause = manga.size > 1 && motion && !touchExploration
-    val mayRotate = visible && inViewport && canPause && !paused && windowFocused &&
+    val canRotate = manga.size > 1 && motion && !touchExploration
+    val mayRotate = visible && inViewport && canRotate && windowFocused &&
         lifecycle.isAtLeast(Lifecycle.State.RESUMED)
-    val rotating = mayRotate && viewportStill && !hovered && !dragging && !(focused && keyboard)
+    val rotating = mayRotate && viewportStill && !hovered && !dragging && !(focused && keyboard) &&
+        openMenus.isEmpty()
     val coverKeys = manga.map { entry -> key(entry.id) { mangaCoverIdentity(entry, repository).cacheKey } }
     // A retained preview will not replay onSuccess when another book changes.
     // Keep readiness only for the exact cover identities still in this repository.
@@ -414,7 +449,6 @@ private fun DesktopFeaturedRecommendations(
     fun markReady(cacheKey: String) {
         if (cacheKey in latestKeys) readyCovers[cacheKey] = true
     }
-    var warmOffset by remember(index, coverKeys) { mutableStateOf(1) }
     val move: (Int) -> Boolean = { step ->
         if (manga.size < 2) false else {
             selectedId = manga[(index + step + manga.size) % manga.size].id
@@ -425,22 +459,13 @@ private fun DesktopFeaturedRecommendations(
     val latestMove by rememberUpdatedState(move)
     LaunchedEffect(rotating, index, coverKeys, repository, manga.map { it.id }) {
         if (!rotating) return@LaunchedEffect
-        while (true) {
-            delay(6_000L)
-            val next = (index + warmOffset) % manga.size
-            val ready = readyCovers[coverKeys[next]] == true || withTimeoutOrNull(1_500L) {
-                snapshotFlow { readyCovers[coverKeys[next]] == true }.first { it }
-            } == true
-            val target = if (ready) next else (1..manga.lastIndex)
-                .map { (index + it) % manga.size }
-                .firstOrNull { readyCovers[coverKeys[it]] == true }
-            if (target != null) {
-                selectedId = manga[target].id
-                break
-            }
-            // A missing or slow jacket must leave other recommendations eligible.
-            warmOffset = warmOffset % manga.lastIndex + 1
+        delay(6_000L)
+        val next = (index + 1) % manga.size
+        if (readyCovers[coverKeys[next]] != true) withTimeoutOrNull(1_500L) {
+            snapshotFlow { readyCovers[coverKeys[next]] == true }.first { it }
         }
+        // Preserve the order, even when the next jacket needs a loading or retry state.
+        selectedId = manga[next].id
     }
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val short = window.shortHeight
@@ -456,7 +481,7 @@ private fun DesktopFeaturedRecommendations(
         val previews = List(previewCount) { (index + it + 1) % manga.size }
         val decode = with(density) { (height.roundToPx().coerceAtLeast(1) + 127) / 128 * 128 }
         if (rotating) {
-            val next = (index + warmOffset) % manga.size
+            val next = (index + 1) % manga.size
             // A visible preview already owns the original download and signals
             // readiness. Its decoded thumbnail also bridges the full-size request.
             // Never race that transfer with an invisible second painter.
@@ -490,21 +515,6 @@ private fun DesktopFeaturedRecommendations(
                 if (manga.size > 1) {
                     Text("${index + 1} / ${manga.size}", color = MaterialTheme.colorScheme.onSurfaceVariant,
                         style = mangaMetricValueStyle(12.sp, 16.sp), modifier = Modifier.padding(end = 6.dp))
-                    if (canPause) {
-                        val action = if (paused) "继续自动轮换" else "暂停自动轮换"
-                        MotionIconButton(onClick = { paused = !paused }, enabled = visible,
-                            modifier = Modifier.size(44.dp), tooltip = action) {
-                            Icon(if (paused) Icons.Outlined.PlayArrow else Icons.Outlined.Pause, action, Modifier.size(17.dp))
-                        }
-                    }
-                    MotionIconButton(onClick = { move(-1) }, enabled = visible,
-                        modifier = Modifier.size(44.dp), tooltip = "上一部推荐") {
-                        Icon(Icons.AutoMirrored.Outlined.ArrowBack, "上一部推荐", Modifier.size(18.dp))
-                    }
-                    MotionIconButton(onClick = { move(1) }, enabled = visible,
-                        modifier = Modifier.size(44.dp), tooltip = "下一部推荐") {
-                        Icon(Icons.AutoMirrored.Outlined.ArrowForward, "下一部推荐", Modifier.size(18.dp))
-                    }
                 }
             }
             if (lead == null) {
@@ -532,7 +542,8 @@ private fun DesktopFeaturedRecommendations(
                         order = { item -> manga.indexOfFirst { it.id == item.id } }, soft = true) { entry ->
                         val enabled = visible && !dragging && entry.id == lead.id
                         val key = mangaCoverIdentity(entry, repository).cacheKey
-                        DesktopBrowseActions(desktopActions?.invoke(entry).orEmpty(), enabled) {
+                        DesktopBrowseActions(desktopActions?.invoke(entry).orEmpty(), enabled,
+                            onMenuPresenceChange = { noteMenu("lead:" + entry.id, it) }) {
                             DesktopFeaturedSpread(entry, repository, enabled, showSource, short, decode,
                                 visible = visible && entry.id == lead.id, onReady = { markReady(key) }, onOpen = onOpen, onRatings = onRatings)
                         }
@@ -542,7 +553,8 @@ private fun DesktopFeaturedRecommendations(
                     val entry = manga[page]
                     val cacheKey = coverKeys[page]
                     DesktopFeaturedPreview(entry, repository, visible, showSource, portrait, onOpen, desktopActions,
-                        onReady = { markReady(cacheKey) })
+                        onReady = { markReady(cacheKey) },
+                        onMenuPresenceChange = { noteMenu("preview:" + entry.id, it) })
                 }
                 if (split) Row(Modifier.fillMaxWidth().height(height),
                     horizontalArrangement = Arrangement.spacedBy(14.dp)) {
@@ -706,6 +718,7 @@ private fun DesktopFeaturedPreview(
     onOpen: (Manga) -> Unit,
     desktopActions: ((Manga) -> List<DesktopMenuAction>)?,
     onReady: () -> Unit,
+    onMenuPresenceChange: (Boolean) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     val host = LocalMangaCoverTransition.current
@@ -715,7 +728,8 @@ private fun DesktopFeaturedPreview(
     val note = if (showSource) manga.sourceName.ifBlank { dev.mangaflow.data.sourceDisplayName(manga.sourceId) }
         else manga.authors.firstOrNull { it.isNotBlank() } ?: manga.latestChapter.ifBlank { manga.status }
     val placement = "discovery-featured-preview"
-    DesktopBrowseActions(desktopActions?.invoke(manga).orEmpty(), enabled) {
+    DesktopBrowseActions(desktopActions?.invoke(manga).orEmpty(), enabled,
+        onMenuPresenceChange = onMenuPresenceChange) {
         val target = Modifier.fillMaxSize().clip(RoundedCornerShape(8.dp))
             .background(if (hovered || focused) colors.onSurface.copy(alpha = .045f) else Color.Transparent)
             .browseIntentWarmup(manga, repository, interaction, enabled)

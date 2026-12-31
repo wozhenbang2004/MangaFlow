@@ -16,6 +16,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ExpandMore
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Fullscreen
 import androidx.compose.material.icons.outlined.FullscreenExit
 import androidx.compose.material.icons.outlined.OpenInNew
@@ -56,6 +57,7 @@ import dev.mangaflow.ui.motion.MotionTextButton
 import kotlinx.coroutines.CancellationException
 import dev.mangaflow.ui.platform.PlatformNotices
 import java.awt.Window
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -137,6 +139,17 @@ class DesktopGameHost {
         }
     }
 
+    /** Keep the viewport and its native input alive while the game handles WM_CLOSE.
+     * Detachment or posting a message is not a process-exit receipt. */
+    internal suspend fun exitGame(slot: GameViewport): Boolean = withContext(Dispatchers.IO) {
+        val requested = native.withLock {
+            if (!slot.process.isAlive) return@withLock true
+            if (closing || slot !in sessions) return@withLock false
+            runCatching { slot.requestExit() }.getOrDefault(false)
+        }
+        !slot.process.isAlive || requested && slot.process.waitFor(10, TimeUnit.SECONDS)
+    }
+
     suspend fun release(): Boolean = withContext(NonCancellable + Dispatchers.IO) {
         val released = native.withLock {
             closing = true
@@ -170,7 +183,7 @@ internal class GameViewport(
     private val wake = Channel<Unit>(Channel.CONFLATED)
     private val reconnect = AtomicBoolean(false)
     private var mount: GameMount? = null
-    private var window: WindowsGameWindow? = null
+    @Volatile private var window: WindowsGameWindow? = null
     private var watcher: Job? = null
 
     @Synchronized fun bind(view: GameMount) {
@@ -281,6 +294,14 @@ internal class GameViewport(
         }
     }
 
+    fun requestExit(): Boolean {
+        if (!process.isAlive) return true
+        val live = window
+        if (live != null && live.requestExit()) return true
+        val handle = port?.let { findUnityChild(process, it) } ?: findGameWindow(process)
+        return requestGameWindowClose(process, handle)
+    }
+
     private fun detach(): Boolean {
         if (!process.isAlive) return true
         window?.let { return it.release() }
@@ -327,17 +348,18 @@ internal fun WindowsGameStage(viewport: GameViewport, title: String, elapsed: ()
     val problem = state.problem
     val fitted = state.fitted
     var leaving by remember(viewport) { mutableStateOf(false) }
+    var exiting by remember(viewport) { mutableStateOf(false) }
     var tooSmall by remember(view) { mutableStateOf(false) }
     var controlsFocused by remember(view) { mutableStateOf(false) }
     val controller = LocalWorkspaceControllerKeys.current
     // The native engine owns gamepad input. Only drive the launcher while its own
     // controls hold focus, never just because the player happens to be loading.
-    ObserveGalController(controller != null && controlsFocused && !leaving) { action ->
-        if (controlsFocused && !leaving) controller?.invoke(action)
+    ObserveGalController(controller != null && controlsFocused && !leaving && !exiting) { action ->
+        if (controlsFocused && !leaving && !exiting) controller?.invoke(action)
     }
     // Leave the fullscreen presentation before parking the live process.
     BackHandler {
-        if (!leaving) {
+        if (!leaving && !exiting) {
             if (fullscreen?.active == true) fullscreen.setActive(false)
             else onRelease()
         }
@@ -363,7 +385,9 @@ internal fun WindowsGameStage(viewport: GameViewport, title: String, elapsed: ()
                 Row(Modifier.fillMaxWidth().padding(horizontal = if (compact) 4.dp else 12.dp),
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(if (compact) 2.dp else 8.dp)) {
                     GameWindowAction(if (compact) "收起游戏，保持运行" else "收起游戏",
-                        Icons.Outlined.ExpandMore, compact, !leaving) { if (!leaving) onRelease() }
+                        Icons.Outlined.ExpandMore, compact, !leaving && !exiting) {
+                        if (!leaving && !exiting) onRelease()
+                    }
                     Column(Modifier.weight(1f)) {
                         Text(title, style = if (short) MaterialTheme.typography.titleSmall else MaterialTheme.typography.titleMedium,
                             maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -375,13 +399,13 @@ internal fun WindowsGameStage(viewport: GameViewport, title: String, elapsed: ()
                     if (fullscreen != null) {
                         GameWindowAction(if (fullscreen.active) "退出全屏" else "全屏",
                             if (fullscreen.active) Icons.Outlined.FullscreenExit else Icons.Outlined.Fullscreen,
-                            compact = true, enabled = !leaving && (fullscreen.active || fitted || tooSmall)) {
-                            if (!leaving) fullscreen.setActive(!fullscreen.active)
+                            compact = true, enabled = !leaving && !exiting && (fullscreen.active || fitted || tooSmall)) {
+                            if (!leaving && !exiting) fullscreen.setActive(!fullscreen.active)
                         }
                     }
                     GameWindowAction(if (leaving) "正在分离" else "独立窗口", Icons.Outlined.OpenInNew,
-                        compact, !leaving) {
-                        if (!leaving) {
+                        compact, !leaving && !exiting) {
+                        if (!leaving && !exiting) {
                             leaving = true
                             scope.launch {
                                 try {
@@ -389,6 +413,20 @@ internal fun WindowsGameStage(viewport: GameViewport, title: String, elapsed: ()
                                     else PlatformNotices.show("还无法分离窗口，请等待游戏载入后重试。")
                                 } finally {
                                     leaving = false
+                                }
+                            }
+                        }
+                    }
+                    GameWindowAction(if (exiting) "正在退出" else "退出游戏", Icons.Outlined.Close,
+                        compact = true, enabled = !leaving && !exiting) {
+                        if (!leaving && !exiting) {
+                            exiting = true
+                            scope.launch {
+                                try {
+                                    if (host.exitGame(viewport)) onRelease()
+                                    else PlatformNotices.show("游戏进程还在运行。请在游戏中保存并确认退出后再试。")
+                                } finally {
+                                    exiting = false
                                 }
                             }
                         }
@@ -415,7 +453,7 @@ internal fun WindowsGameStage(viewport: GameViewport, title: String, elapsed: ()
                                     color = Color.White, style = MaterialTheme.typography.bodySmall)
                                 else -> {
                                     Text(problem.orEmpty(), notice, color = Color.White, style = MaterialTheme.typography.bodyMedium)
-                                    MotionTextButton(onClick = { if (!leaving) host.resume(viewport) }) {
+                                    MotionTextButton(onClick = { if (!leaving && !exiting) host.resume(viewport) }) {
                                         Text("重新连接画面", color = Color.White)
                                     }
                                 }

@@ -2242,6 +2242,7 @@ private fun DesktopBrowsePagination(
 internal fun DesktopBrowseActions(
     actions: List<DesktopMenuAction>,
     enabled: Boolean,
+    onMenuPresenceChange: ((Boolean) -> Unit)? = null,
     content: @Composable () -> Unit,
 ) {
     if (platformKind != PlatformKind.DESKTOP || actions.isEmpty()) {
@@ -2252,13 +2253,24 @@ internal fun DesktopBrowseActions(
     val hovered by interaction.collectIsHoveredAsState()
     var focused by remember { mutableStateOf(false) }
     var menuOpen by remember { mutableStateOf(false) }
-    DesktopContextMenuArea(actions, enabled = enabled && !menuOpen) {
+    var contextOpen by remember { mutableStateOf(false) }
+    val latestPresence by rememberUpdatedState(onMenuPresenceChange)
+    DisposableEffect(Unit) {
+        onDispose { if (menuOpen || contextOpen) latestPresence?.invoke(false) }
+    }
+    DesktopContextMenuArea(actions, onMenuPresenceChange = { present ->
+        contextOpen = present
+        latestPresence?.invoke(contextOpen || menuOpen)
+    }, enabled = enabled && !menuOpen) {
         Box(Modifier.fillMaxWidth()
             .hoverable(interactionSource = interaction, enabled = enabled)
             .onFocusChanged { focused = it.hasFocus }.focusGroup()) {
             content()
             if (enabled && (hovered || focused || menuOpen)) Box(Modifier.align(Alignment.TopEnd)) {
-                DesktopMoreButton(actions, label = "漫画操作", onExpandedChange = { menuOpen = it })
+                DesktopMoreButton(actions, label = "漫画操作", onExpandedChange = { present ->
+                    menuOpen = present
+                    latestPresence?.invoke(contextOpen || menuOpen)
+                })
             }
         }
     }

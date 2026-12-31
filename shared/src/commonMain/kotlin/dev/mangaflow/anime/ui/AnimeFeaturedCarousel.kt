@@ -26,15 +26,11 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.PagerDefaults
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.ArrowForward
-import androidx.compose.material.icons.outlined.Pause
-import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -101,7 +97,6 @@ import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.LocalTouchExplorationEnabled
 import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionButton
-import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.motionPress
 import dev.mangaflow.ui.motion.sceneArrival
 import dev.mangaflow.ui.platform.*
@@ -127,7 +122,7 @@ internal data class AnimeFeaturedEntry(
 
 private data class FeaturedPosterInfo(val cover: AnimeCover, val cacheKey: MemoryCache.Key?)
 
-private const val DESKTOP_ANIME_FEATURED_INTERVAL_MILLIS = 6_000L
+private const val ANIME_FEATURED_INTERVAL_MILLIS = 6_000L
 
 /** One geometry for every page, including loading. A long title, a missing rating or a
  * local checkpoint must not move the poster or the primary action between swipes. */
@@ -253,7 +248,7 @@ internal fun AnimeFeaturedCarousel(
         val scope = rememberCoroutineScope()
         val feedback = rememberFeelFeedback()
         val pageKeys = remember(entries) { entries.map { it.key } }
-        var rotationRequested by rememberSaveable { mutableStateOf(true) }
+        var menuOwner by remember { mutableStateOf<String?>(null) }
         var requestedKey by remember(state) { mutableStateOf<String?>(null) }
         var selectionJob by remember(state) { mutableStateOf<Job?>(null) }
         var commandGeneration by remember(state) { mutableIntStateOf(0) }
@@ -261,7 +256,6 @@ internal fun AnimeFeaturedCarousel(
         fun selectPage(index: Int): Boolean {
             val target = pageKeys.getOrNull(index) ?: return false
             if (!active || !visible) return false
-            rotationRequested = false
             if (requestedKey == target || requestedKey == null && !state.isScrollInProgress && settledKey() == target) return false
             val generation = ++commandGeneration
             selectionJob?.cancel()
@@ -289,7 +283,6 @@ internal fun AnimeFeaturedCarousel(
                 state.interactionSource.interactions.collectLatest { event ->
                     when (event) {
                         is DragInteraction.Start -> {
-                            rotationRequested = false
                             selectionJob?.cancel()
                             requestedKey = null
                             drag = event
@@ -347,28 +340,34 @@ internal fun AnimeFeaturedCarousel(
         var hasFocus by remember { mutableStateOf(false) }
         val keyboardFocus = hasFocus && (if (desktop) desktopKeyboard?.value == true else inputMode.inputMode == InputMode.Keyboard)
         val resumed = LocalLifecycleOwner.current.lifecycle.currentStateAsState().value.isAtLeast(Lifecycle.State.RESUMED)
-        val allowRotation = !personalized && desktop && motion && entries.size > 1 && !LocalTouchExplorationEnabled.current
-        LaunchedEffect(keyboardFocus) { if (keyboardFocus) rotationRequested = false }
+        val allowRotation = motion && entries.size > 1 && !LocalTouchExplorationEnabled.current
+        LaunchedEffect(active, visible, pageKeys) {
+            if (!active || !visible || menuOwner?.let { it !in pageKeys } == true) menuOwner = null
+        }
         val windowFocused = LocalWindowInfo.current.isWindowFocused
         val artworkActive = active && visible && resumed && windowFocused
-        val autoAdvance = allowRotation && rotationRequested && artworkActive && restore == null &&
-            !hovered && !dragged && !keyboardFocus
+        val autoAdvance = allowRotation && artworkActive && restore == null &&
+            !hovered && !dragged && !keyboardFocus && menuOwner == null
         val settledPage = state.settledPage.coerceIn(entries.indices)
         LaunchedEffect(autoAdvance, state, pageKeys, artworkKeys, settledPage, requestedKey) {
             if (!autoAdvance || requestedKey != null) return@LaunchedEffect
-            snapshotFlow { !state.isScrollInProgress }.first { it }
-            delay(DESKTOP_ANIME_FEATURED_INTERVAL_MILLIS)
-            val next = (settledPage + 1) % pageKeys.size
-            // The title and actions remain available beside a failed jacket.
-            // Keep that recommendation in rotation even when another cover is cached.
-            val nextCover = artworkKeys[next]
-            if (nextCover !in readyCovers && nextCover !in failedCovers) withTimeoutOrNull(1_500L) {
-                snapshotFlow { nextCover in readyCovers || nextCover in failedCovers }.first { it }
+            while (true) {
+                snapshotFlow { !state.isScrollInProgress }.first { it }
+                delay(ANIME_FEATURED_INTERVAL_MILLIS)
+                val next = (settledPage + 1) % pageKeys.size
+                // The title and actions remain available beside a failed jacket.
+                // Keep that recommendation in rotation even when another cover is cached.
+                val nextCover = artworkKeys[next]
+                if (nextCover !in readyCovers && nextCover !in failedCovers) withTimeoutOrNull(1_500L) {
+                    snapshotFlow { nextCover in readyCovers || nextCover in failedCovers }.first { it }
+                }
+                if (requestedKey != null || state.settledPage != settledPage) return@LaunchedEffect
+                if (state.isScrollInProgress) continue
+                if (next == settledPage + 1) state.animateScrollToPage(next, animationSpec =
+                    tween(MangaMotion.Enter, easing = MangaMotion.EnterEasing))
+                else state.scrollToPage(next)
+                break
             }
-            if (state.isScrollInProgress || requestedKey != null || state.settledPage != settledPage) return@LaunchedEffect
-            if (next == settledPage + 1) state.animateScrollToPage(next, animationSpec =
-                tween(MangaMotion.Enter, easing = MangaMotion.EnterEasing))
-            else state.scrollToPage(next)
         }
         val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
         fun decodePixels(size: Dp): Int = with(density) {
@@ -390,22 +389,10 @@ internal fun AnimeFeaturedCarousel(
             latestRestored(restore)
         }
         var stripHasFocus by remember { mutableStateOf(false) }
-        val arrowSpace = if (!desktop) 0.dp else if (allowRotation) 132.dp else 88.dp
-        val countOnly = maxWidth - arrowSpace < 44.dp * entries.size
-        val arrows = desktop || countOnly
-        val rotationButton: @Composable () -> Unit = {
-            if (allowRotation) {
-                val rotationAction = if (rotationRequested) "暂停自动轮换" else "继续自动轮换"
-                MotionIconButton(onClick = { rotationRequested = !rotationRequested },
-                    modifier = Modifier.size(44.dp), enabled = active, tooltip = rotationAction) {
-                    Icon(if (rotationRequested) Icons.Outlined.Pause else Icons.Outlined.PlayArrow,
-                        rotationAction, Modifier.size(17.dp))
-                }
-            }
-        }
+        val countOnly = maxWidth < 48.dp * entries.size
         Box(Modifier.fillMaxWidth().height(galleryHeight)
-            .then(if (desktop) Modifier.hoverable(carouselInteraction, enabled = active)
-                .onFocusChanged { hasFocus = it.hasFocus } else Modifier)
+            .then(if (desktop) Modifier.hoverable(carouselInteraction, enabled = active) else Modifier)
+            .onFocusChanged { hasFocus = it.hasFocus }
             .onPreviewKeyEvent { event ->
                 if (!active || !visible || entries.size <= 1 || event.type != KeyEventType.KeyDown ||
                     event.isAltPressed || event.isCtrlPressed || event.isMetaPressed) false
@@ -420,7 +407,7 @@ internal fun AnimeFeaturedCarousel(
                 }
             }.focusGroup()) {
             HorizontalPager(state = state, beyondViewportPageCount = if (
-                artworkActive && !personalized && currentCoverReady) 1 else 0,
+                artworkActive && (!personalized || allowRotation) && currentCoverReady) 1 else 0,
                 flingBehavior = fling, userScrollEnabled = active, key = pages.pageKey,
                 modifier = Modifier.width(cardWidth).height(layout.height).clip(shape)
                     .semantics { stateDescription = "番剧 " + (settledPage + 1) + " / " + entries.size }) { index ->
@@ -432,7 +419,11 @@ internal fun AnimeFeaturedCarousel(
                 val open: () -> Unit = { if (acceptsTap()) onOpen(item) }
                 val actions = workActions.forCurrent { if (acceptsTap()) it else null }
                 DesktopContextMenuArea(subject?.let { actions.desktopMenu(it, open) }.orEmpty(),
-                    onMenuOpened = { rotationRequested = false }) {
+                    onMenuOpened = { menuOwner = item.key },
+                    onMenuPresenceChange = { present ->
+                        if (present) menuOwner = item.key
+                        else if (menuOwner == item.key) menuOwner = null
+                    }) {
                     AnimeFeaturedCard(item, frame, layout, imageWidthPx, imageHeightPx,
                         readyCovers[artworkKey], arrival, enabled, artworkActive,
                         modifier = Modifier.fillMaxSize().clip(shape).then(
@@ -455,18 +446,12 @@ internal fun AnimeFeaturedCarousel(
             }
             if (side) {
                 AnimeFeaturedIndex(entries, settledPage, active, onSelect = { selectPage(it) },
-                    onPreviewFocus = ::previewFocusedPage, rotationButton = rotationButton,
+                    onPreviewFocus = ::previewFocusedPage,
                     modifier = Modifier.align(Alignment.CenterEnd).width(frame.indexWidth).height(layout.height)
                         .sceneArrival(arrival, 2, 8.dp).onFocusChanged { stripHasFocus = it.hasFocus }.focusGroup())
             } else if (entries.size > 1) Row(Modifier.align(Alignment.BottomStart)
                 .fillMaxWidth().height(footerHeight).sceneArrival(arrival, 2, 8.dp),
                 verticalAlignment = Alignment.CenterVertically) {
-                rotationButton()
-                if (arrows) MotionIconButton(onClick = { selectPage(navigationIndex() - 1) },
-                    enabled = active && navigationIndex() > 0, modifier = Modifier.size(44.dp),
-                    tooltip = "上一部番剧") {
-                    Icon(Icons.AutoMirrored.Outlined.ArrowBack, "上一部番剧", Modifier.size(18.dp))
-                }
                 if (countOnly) BoxWithConstraints(Modifier.weight(1f), contentAlignment = Alignment.Center) {
                     val page = if (maxWidth < 32.dp * density.fontScale) (settledPage + 1).toString()
                         else "${settledPage + 1}/${entries.size}"
@@ -516,11 +501,6 @@ internal fun AnimeFeaturedCarousel(
                         }
                     }
                 }
-                if (arrows) MotionIconButton(onClick = { selectPage(navigationIndex() + 1) },
-                    enabled = active && navigationIndex() < entries.lastIndex, modifier = Modifier.size(44.dp),
-                    tooltip = "下一部番剧") {
-                    Icon(Icons.AutoMirrored.Outlined.ArrowForward, "下一部番剧", Modifier.size(18.dp))
-                }
             }
         }
     }
@@ -529,8 +509,7 @@ internal fun AnimeFeaturedCarousel(
 /** Select the main card without starting another image pipeline or opening a work. */
 @Composable
 private fun AnimeFeaturedIndex(entries: List<AnimeFeaturedEntry>, selected: Int, active: Boolean,
-    onSelect: (Int) -> Unit, onPreviewFocus: (Int) -> Unit,
-    rotationButton: @Composable () -> Unit, modifier: Modifier) {
+    onSelect: (Int) -> Unit, onPreviewFocus: (Int) -> Unit, modifier: Modifier) {
     val colors = MaterialTheme.colorScheme
     Column(modifier, verticalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterVertically)) {
         Row(Modifier.fillMaxWidth().height(44.dp).padding(start = 12.dp),
@@ -538,7 +517,6 @@ private fun AnimeFeaturedIndex(entries: List<AnimeFeaturedEntry>, selected: Int,
             Text("${selected + 1} / ${entries.size}", Modifier.weight(1f).clearAndSetSemantics { },
                 style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
                 color = colors.onSurfaceVariant, maxLines = 1)
-            rotationButton()
         }
         Column(Modifier.weight(1f, fill = false).heightIn(max = 66.dp * entries.size).selectableGroup(),
             verticalArrangement = Arrangement.spacedBy(3.dp)) {
