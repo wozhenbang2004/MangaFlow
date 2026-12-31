@@ -591,7 +591,7 @@ class SiteRankingsRepository(context: PlatformContext) {
     }
 
     private suspend fun optionalIdentity(load: suspend () -> RankedIdentity?): RankedIdentity? = try {
-        withTimeoutOrNull(5_000L) { load() }
+        withTimeoutOrNull(ExperiencePolicyStore.get(cacheContext).state.value.runtime.rankingIdentityReadSeconds.toLong() * 1_000L) { load() }
     } catch (cancel: CancellationException) { throw cancel
     } catch (_: Exception) { null }
 

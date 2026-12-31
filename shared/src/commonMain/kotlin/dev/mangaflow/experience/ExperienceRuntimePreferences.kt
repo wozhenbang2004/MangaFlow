@@ -24,6 +24,10 @@ data class ExperienceRuntimePreferences(
     val tileDecodeRequests: Int? = null,
     val chapterPreparationTimeoutSeconds: Int = 25,
     val networkCheckTimeoutSeconds: Int = 240,
+    val animeDiscoveryReadSeconds: Int = 8,
+    val animeDiscoveryInlineRetryBudgetSeconds: Int = 4,
+    val animeScoreReadSeconds: Int = 4,
+    val rankingIdentityReadSeconds: Int = 5,
     val imageConnectSeconds: Int = 20,
     val imageTotalMinutes: Int = 30,
     val materializationMiB: Int? = null,
@@ -77,6 +81,10 @@ enum class ExperienceRuntimeField(
     TILE_DECODES("分块解码", "个", ExperienceRuntimeGroup.PARALLEL, followsAutomatic = true, help = "Windows/iOS区域图片的解码许可；Android由原生图片引擎管理。"),
     CHAPTER_TIMEOUT("目录等待", "秒", ExperienceRuntimeGroup.BACKGROUND, help = "下载目录准备请求的时间预算。"),
     CHECK_TIMEOUT("检查时限", "秒", ExperienceRuntimeGroup.BACKGROUND, help = "一轮线路检查的整体时间预算。"),
+    ANIME_DISCOVERY_READ("番剧发现等待", "秒", ExperienceRuntimeGroup.BACKGROUND, help = "单次公开番剧目录或日历的读取等待；失败保留已有结果。"),
+    ANIME_DISCOVERY_RETRY("番剧发现重试等待", "秒", ExperienceRuntimeGroup.BACKGROUND, minimum = 0, help = "发现页自动重试允许的等待时长；0不在当前请求内等待重试，不会绕过服务端冷却。"),
+    ANIME_SCORE_READ("番剧评分等待", "秒", ExperienceRuntimeGroup.BACKGROUND, help = "补充 AniList 作品身份及评分的等待时长。"),
+    RANKING_IDENTITY_READ("漫画榜单关联等待", "秒", ExperienceRuntimeGroup.BACKGROUND, help = "榜单作品单个外部身份补充的等待时长，不影响榜单本身的读取。"),
     IMAGE_CONNECT("图片连接", "秒", ExperienceRuntimeGroup.BACKGROUND, help = "图片建立连接的等待；平台不支持独立连接计时的端使用请求时限。"),
     IMAGE_TOTAL("单图总时限", "分钟", ExperienceRuntimeGroup.BACKGROUND, help = "单次图片传输的整体时限；无新数据等待单独在多源恢复中配置。"),
     MATERIALIZATION("图片处理内存", "MiB", ExperienceRuntimeGroup.CACHE, followsAutomatic = true, help = "图片处理工作预算，含脚本压缩缓冲、原生JM还原及增强分块缓冲，与单图压缩大小和磁盘窗口分开。增强在此额度内选择兼容分块；原生模型内部内存另受设备保护，额度不是实测RSS。"),
@@ -106,6 +114,8 @@ enum class ExperienceRuntimeField(
         PREVIEW_WIDTH -> p.previewWidthPx; PREVIEW_HEIGHT -> p.previewHeightPx; STANDBY_WIDTH -> p.standbyPreviewWidthPx; STANDBY_HEIGHT -> p.standbyPreviewHeightPx
         CHAPTER_PREPARATION -> p.chapterPreparationRequests; TILE_DECODES -> p.tileDecodeRequests
         CHAPTER_TIMEOUT -> p.chapterPreparationTimeoutSeconds; CHECK_TIMEOUT -> p.networkCheckTimeoutSeconds; IMAGE_CONNECT -> p.imageConnectSeconds; IMAGE_TOTAL -> p.imageTotalMinutes
+        ANIME_DISCOVERY_READ -> p.animeDiscoveryReadSeconds; ANIME_DISCOVERY_RETRY -> p.animeDiscoveryInlineRetryBudgetSeconds
+        ANIME_SCORE_READ -> p.animeScoreReadSeconds; RANKING_IDENTITY_READ -> p.rankingIdentityReadSeconds
         MATERIALIZATION -> p.materializationMiB; MAX_IMAGE -> p.maxImageMiB; SCRIPT_PIXELS -> p.scriptDecodeMiPixels; FALLBACK_PIXELS -> p.fallbackDecodeMiPixels
         RESOURCE_SAMPLE -> p.resourceSampleSeconds; CACHE_SAMPLE -> p.cacheSampleSeconds; DISK_RESERVE -> p.diskReserveMiB
         DISK_RECOVERY -> p.diskRecoveryMiB; CATALOG -> p.catalogMiB; CATALOG_MEMORY -> p.catalogMemoryMiB; CATALOG_ENTRIES -> p.catalogMemoryEntries; MEMORY_RECOVERY -> p.memoryRecoverySeconds
@@ -122,6 +132,8 @@ enum class ExperienceRuntimeField(
             PREVIEW_WIDTH -> p.copy(previewWidthPx = n!!); PREVIEW_HEIGHT -> p.copy(previewHeightPx = n!!); STANDBY_WIDTH -> p.copy(standbyPreviewWidthPx = n!!); STANDBY_HEIGHT -> p.copy(standbyPreviewHeightPx = n!!)
             CHAPTER_PREPARATION -> p.copy(chapterPreparationRequests = n); TILE_DECODES -> p.copy(tileDecodeRequests = n)
             CHAPTER_TIMEOUT -> p.copy(chapterPreparationTimeoutSeconds = n!!); CHECK_TIMEOUT -> p.copy(networkCheckTimeoutSeconds = n!!); IMAGE_CONNECT -> p.copy(imageConnectSeconds = n!!); IMAGE_TOTAL -> p.copy(imageTotalMinutes = n!!)
+            ANIME_DISCOVERY_READ -> p.copy(animeDiscoveryReadSeconds = n!!); ANIME_DISCOVERY_RETRY -> p.copy(animeDiscoveryInlineRetryBudgetSeconds = n!!)
+            ANIME_SCORE_READ -> p.copy(animeScoreReadSeconds = n!!); RANKING_IDENTITY_READ -> p.copy(rankingIdentityReadSeconds = n!!)
             MATERIALIZATION -> p.copy(materializationMiB = n); MAX_IMAGE -> p.copy(maxImageMiB = n!!); SCRIPT_PIXELS -> p.copy(scriptDecodeMiPixels = n!!); FALLBACK_PIXELS -> p.copy(fallbackDecodeMiPixels = n)
             RESOURCE_SAMPLE -> p.copy(resourceSampleSeconds = n!!); CACHE_SAMPLE -> p.copy(cacheSampleSeconds = n!!); DISK_RESERVE -> p.copy(diskReserveMiB = n)
             DISK_RECOVERY -> p.copy(diskRecoveryMiB = n!!); CATALOG -> p.copy(catalogMiB = n); CATALOG_MEMORY -> p.copy(catalogMemoryMiB = n!!); CATALOG_ENTRIES -> p.copy(catalogMemoryEntries = n!!); MEMORY_RECOVERY -> p.copy(memoryRecoverySeconds = n!!)

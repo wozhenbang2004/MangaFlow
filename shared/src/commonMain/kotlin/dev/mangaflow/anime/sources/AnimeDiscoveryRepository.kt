@@ -31,6 +31,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import dev.mangaflow.experience.ExperiencePolicyStore
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.daysUntil
@@ -109,7 +110,7 @@ class AnimeDiscoveryRepository(private val context: PlatformContext) {
             val variables = JSONObject().put("id", aniListId).put("idMal", malId)
             if (!byId && year != null) variables.put("search", title).putAniListReleaseYear(year)
             checkRoute(query, route)
-            val response = withTimeoutOrNull(ANILIST_SCORE_TIMEOUT_MILLIS) {
+            val response = withTimeoutOrNull(ExperiencePolicyStore.get(context).state.value.runtime.animeScoreReadSeconds.toLong() * 1_000L) {
                 val http = AnimeHttp(ANILIST_PROVIDER, route)
                 try {
                     val payload = http.json(ANILIST_API, AnimeSourceStage.METADATA, "POST",
@@ -204,12 +205,15 @@ class AnimeDiscoveryRepository(private val context: PlatformContext) {
                 return it.value
             }
         }
+        val runtime = ExperiencePolicyStore.get(context).state.value.runtime
+        val readMillis = runtime.animeDiscoveryReadSeconds.toLong() * 1_000L
+        val retryBudgetMillis = runtime.animeDiscoveryInlineRetryBudgetSeconds.toLong() * 1_000L
         val generation = cache.generation
         val http = AnimeHttp(providerId(query), route)
         return try {
             suspend fun read(): JSONObject {
                 checkRoute(query, route)
-                return withTimeoutOrNull(READ_TIMEOUT_MILLIS) {
+                return withTimeoutOrNull(readMillis) {
                     when {
                         query.calendar -> {
                             val response = http.request(animePublicUrl("https://api.bgm.tv/calendar"), AnimeSourceStage.METADATA)
@@ -232,7 +236,7 @@ class AnimeDiscoveryRepository(private val context: PlatformContext) {
                 if (forceRefresh || failure.stopsAutomaticDiscovery ||
                     networkFailureKind(failure) == NetworkFailureKind.NO_NETWORK) throw failure
                 val wait = discoveryRetryDelay(failure, transientDelay = 450L)
-                    ?.takeIf { it <= INLINE_RETRY_BUDGET_MILLIS } ?: throw failure
+                    ?.takeIf { it <= retryBudgetMillis } ?: throw failure
                 delay(wait)
                 read()
             }
@@ -514,10 +518,7 @@ class AnimeDiscoveryRepository(private val context: PlatformContext) {
     private companion object {
         const val BANGUMI_PAGE_SIZE = 20
         const val ANILIST_PAGE_SIZE = 24
-        const val READ_TIMEOUT_MILLIS = 8_000L
-        const val INLINE_RETRY_BUDGET_MILLIS = 4_000L
         const val ANILIST_SCORE_LIMIT = 20
-        const val ANILIST_SCORE_TIMEOUT_MILLIS = 4_000L
         val ANILIST_QUERY = """
             query Discovery(${'$'}page: Int!, ${'$'}perPage: Int!, ${'$'}sort: [MediaSort], ${'$'}year: Int,
               ${'$'}season: MediaSeason, ${'$'}genres: [String], ${'$'}tags: [String], ${'$'}from: FuzzyDateInt, ${'$'}until: FuzzyDateInt) {
