@@ -255,6 +255,7 @@ internal fun FeaturedCarousel(manga: List<Manga>, repository: MangaRepository, v
         val keyboard = LocalInputModeManager.current.inputMode == InputMode.Keyboard
         var inViewport by remember { mutableStateOf(false) }
         var hasFocus by remember { mutableStateOf(false) }
+        val pointer = remember { CarouselPointerGuard() }
         LaunchedEffect(state, visible, manga) {
             if (!visible) return@LaunchedEffect
             var dragOrigin: Int? = null
@@ -287,11 +288,13 @@ internal fun FeaturedCarousel(manga: List<Manga>, repository: MangaRepository, v
         }
         val currentCoverReady = covers.getOrNull(state.currentPage)?.cacheKey?.let { readyCovers[it] } == true
         val settledPage = state.settledPage.coerceIn(manga.indices)
-        val rotating = visible && inViewport && motion && !touchExploration && windowFocused &&
+        val rotating = visible && viewportStill && inViewport && motion && !touchExploration && windowFocused &&
             lifecycle.isAtLeast(Lifecycle.State.RESUMED) && manga.size > 1 &&
-            !dragged && !(hasFocus && keyboard)
-        LaunchedEffect(state, rotating, settledPage, manga.map { it.id }, covers.map { it.cacheKey }, repository) {
+            !dragged && !pointer.pressed && !(hasFocus && keyboard)
+        val currentRotation by rememberUpdatedState(rotating)
+        LaunchedEffect(state, rotating, pointer.contact, settledPage, manga.map { it.id }, covers.map { it.cacheKey }, repository) {
             if (!rotating) return@LaunchedEffect
+            val contact = pointer.contact
             while (true) {
                 snapshotFlow { !state.isScrollInProgress }.first { it }
                 delay(6_000L)
@@ -302,7 +305,8 @@ internal fun FeaturedCarousel(manga: List<Manga>, repository: MangaRepository, v
                 }
                 // The same page must still be the user's selected page after preparation.
                 // Slow or missing artwork does not permanently suppress its recommendation.
-                if (state.settledPage != settledPage) return@LaunchedEffect
+                if (!currentRotation || pointer.pressed || pointer.contact != contact || state.settledPage != settledPage)
+                    return@LaunchedEffect
                 if (state.isScrollInProgress) continue
                 if (next == settledPage + 1) state.animateScrollToPage(next,
                     animationSpec = spring(MangaMotion.GestureDamping, MangaMotion.GestureStiffness))
@@ -329,7 +333,7 @@ internal fun FeaturedCarousel(manga: List<Manga>, repository: MangaRepository, v
         val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
         val imageWidthPx = with(density) { preferredWidth.roundToPx() }.coerceAtLeast(1)
         val imageHeightPx = with(density) { artworkHeight.roundToPx() }.coerceAtLeast(1)
-        Column(Modifier.height(galleryHeight).padding(bottom = 2.dp),
+        Column(Modifier.height(galleryHeight).padding(bottom = 2.dp).then(pointer.modifier()),
             verticalArrangement = Arrangement.spacedBy(2.dp)) {
             HorizontalPager(state = state, pageSize = PageSize.Fixed(preferredWidth),
                 // The adopted cover shadow draws outside its mask. Give its vertical
@@ -425,6 +429,7 @@ private fun DesktopFeaturedRecommendations(
     var focused by remember { mutableStateOf(false) }
     var dragging by remember { mutableStateOf(false) }
     var inViewport by remember { mutableStateOf(false) }
+    val pointer = remember { CarouselPointerGuard() }
     val openMenus = remember { mutableStateMapOf<String, Boolean>() }
     fun noteMenu(owner: String, present: Boolean) {
         if (present) openMenus[owner] = true else openMenus.remove(owner)
@@ -435,8 +440,9 @@ private fun DesktopFeaturedRecommendations(
     val canRotate = manga.size > 1 && motion && !touchExploration
     val mayRotate = visible && inViewport && canRotate && windowFocused &&
         lifecycle.isAtLeast(Lifecycle.State.RESUMED)
-    val rotating = mayRotate && viewportStill && !hovered && !dragging && !(focused && keyboard) &&
+    val rotating = mayRotate && viewportStill && !hovered && !dragging && !pointer.pressed && !(focused && keyboard) &&
         openMenus.isEmpty()
+    val currentRotation by rememberUpdatedState(rotating)
     val coverKeys = manga.map { entry -> key(entry.id) { mangaCoverIdentity(entry, repository).cacheKey } }
     // A retained preview will not replay onSuccess when another book changes.
     // Keep readiness only for the exact cover identities still in this repository.
@@ -457,14 +463,17 @@ private fun DesktopFeaturedRecommendations(
         }
     }
     val latestMove by rememberUpdatedState(move)
-    LaunchedEffect(rotating, index, coverKeys, repository, manga.map { it.id }) {
+    LaunchedEffect(rotating, pointer.contact, index, coverKeys, repository, manga.map { it.id }) {
         if (!rotating) return@LaunchedEffect
+        val contact = pointer.contact
         delay(6_000L)
         val next = (index + 1) % manga.size
         if (readyCovers[coverKeys[next]] != true) withTimeoutOrNull(1_500L) {
             snapshotFlow { readyCovers[coverKeys[next]] == true }.first { it }
         }
         // Preserve the order, even when the next jacket needs a loading or retry state.
+        if (!currentRotation || pointer.pressed || pointer.contact != contact || openMenus.isNotEmpty() ||
+            manga.indexOfFirst { it.id == selectedId }.coerceAtLeast(0) != index) return@LaunchedEffect
         selectedId = manga[next].id
     }
     BoxWithConstraints(Modifier.fillMaxWidth()) {
@@ -507,7 +516,7 @@ private fun DesktopFeaturedRecommendations(
                     Key.DirectionRight -> move(if (rtl) -1 else 1)
                     else -> false
                 }
-            }.focusGroup(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            }.focusGroup().then(pointer.modifier()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(Modifier.fillMaxWidth().heightIn(min = 44.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text("精选推荐", modifier = Modifier.weight(1f).semantics { heading() },
                     style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant,

@@ -1140,8 +1140,10 @@ internal fun GalgameStage(
                                 if (canRotate) {
                                     val order = latestOrder
                                     val oldId = current.id
+                                    val contact = lastContact
                                     delay(6_000L)
-                                    if (!canRotate || latestOrder != order || !window.isWindowFocused) return@LaunchedEffect
+                                    if (!canRotate || pressed || lastContact != contact || latestOrder != order || !window.isWindowFocused)
+                                        return@LaunchedEffect
                                     val index = order.indexOf(oldId)
                                     val next = order.getOrNull((index + 1) % order.size)
                                     if (index >= 0 && next != null && latestSelect(next)) pendingGameId = next

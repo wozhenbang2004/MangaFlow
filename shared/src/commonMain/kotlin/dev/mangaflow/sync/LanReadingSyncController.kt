@@ -566,8 +566,11 @@ internal class LanReadingSyncController(
      * It does not need local discovery, a LAN pairing, or any source account credential. */
     internal suspend fun synchronizePrivateGitHub(repository: String, token: String, key: String): String =
         withContext(Dispatchers.IO) {
-            if (!githubReadingSyncAvailable) throw GitHubReadingSyncFailure("此平台暂不支持 GitHub 加密同步。")
+            if (!githubReadingSyncAvailable || !_state.value.supported) throw GitHubReadingSyncFailure("此平台暂不支持 GitHub 加密同步。")
+            if (!ready.value || !Regex("[a-f0-9]{64}").matches(ownId))
+                throw GitHubReadingSyncFailure("本机阅读同步身份尚未初始化，请稍后重试。")
             val session = GitHubReadingSession(repository, token, key)
+            var localChangesMayExist = false
             try {
                 // Do not hold the LAN transaction lock while connecting to GitHub.
                 val remote = session.read()
@@ -615,6 +618,7 @@ internal class LanReadingSyncController(
                     val result = JSONObject().put("format", "kayo-github-reading-v1")
                     suspend fun mergeSection(name: String, original: LanReadingLedger?, sources: Set<String>,
                         novel: Boolean = false, animeDomain: Boolean = false) {
+                        localChangesMayExist = true
                         val merged = commitLedger(sources, original, null, novel, ::current, animeDomain)
                         val localWire = LanReadingCodec.encode(merged, local = false, sources = sources,
                             novel = novel, anime = animeDomain)
@@ -638,9 +642,12 @@ internal class LanReadingSyncController(
                     else "GitHub 已确认加密同步提交。本机待确认的阅读冲突可在同一窗口处理。"
                 }
             } catch (failure: CancellationException) { throw failure }
-            catch (failure: GitHubReadingSyncFailure) { throw failure }
-            catch (_: Exception) {
-                throw GitHubReadingSyncFailure("同步未能完整确认；本机已合并的阅读记录仍然保留，请再次同步。")
+            catch (failure: GitHubReadingSyncFailure) {
+                if (!localChangesMayExist) throw failure
+                throw GitHubReadingSyncFailure("${failure.message ?: "同步未能完整确认。"} 本机已合并的记录仍保留；远端提交未确认，请明确重试。")
+            } catch (_: Exception) {
+                throw GitHubReadingSyncFailure(if (localChangesMayExist) "同步未能完整确认；本机已合并的记录仍保留，请再次同步。"
+                    else "同步尚未确认，本机未开始合并，请核对设置后重试。")
             } finally { session.close() }
         }
 

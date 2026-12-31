@@ -523,11 +523,13 @@ private fun GitHubReadingPanel(controller: LanReadingSyncController, state: LanR
     SettingsDisclosure("GitHub 加密同步", "可选公网 · 手动合并", Icons.Outlined.Link, editor.expanded,
         { if (!editor.busy && accepting()) editor.expanded = !editor.expanded }) {
         val colors = MaterialTheme.colorScheme
-        val editable = !editor.busy
+        val editable = !editor.busy && state.supported
         val opener = androidx.compose.ui.platform.LocalUriHandler.current
         Text("使用自己已初始化的专用私有仓库，跨网络合并普通漫画和轻小说阅读记录；番剧范围可下方选择。应用仅发送加密记录，账号、播放地址、离线文件及源配置保留在本机。",
             style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
-        Text("GitHub 令牌只用于官方 API 身份验证。请创建仅限该仓库、Contents 读写权限的细粒度令牌。先在第一台设备生成密钥，安全保存，并在其他设备输入完全相同的密钥。关闭窗口后输入会清除。",
+        Text("GitHub 令牌只用于官方 API 身份验证。请创建仅限该仓库、Contents 读写权限的细粒度令牌。先在第一台设备生成密钥，安全保存，并在其他设备输入完全相同的密钥。关闭窗口后输入会清除。GitHub 保留加密提交历史，密钥丢失将无法解密。",
+            style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+        if (!state.supported) Text("此设备尚无支持的本机同步身份，GitHub 同步暂不可用。",
             style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
         MotionTextButton(onClick = {
             if (accepting()) runCatching { opener.openUri("https://github.com/settings/personal-access-tokens/new") }
@@ -559,7 +561,7 @@ private fun GitHubReadingPanel(controller: LanReadingSyncController, state: LanR
         Text("此范围同时适用于局域网；关闭番剧同步不会清除远端已有番剧记录。",
             style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
         MotionButton(onClick = {
-            if (!accepting() || editor.busy || editor.repository.isBlank() || editor.token.isBlank() || editor.key.isBlank())
+            if (!accepting() || !state.supported || editor.busy || editor.repository.isBlank() || editor.token.isBlank() || editor.key.isBlank())
                 return@MotionButton
             val repository = editor.repository.trim()
             val token = editor.token.trim()

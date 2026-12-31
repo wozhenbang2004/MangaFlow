@@ -1,6 +1,7 @@
 package dev.mangaflow.anime.ui
 
 import dev.mangaflow.ui.discoveryPaper
+import dev.mangaflow.ui.CarouselPointerGuard
 import dev.mangaflow.ui.mangaCoverCard
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
@@ -330,6 +331,7 @@ internal fun AnimeFeaturedCarousel(
         val currentCover = artworkKeys[state.currentPage.coerceIn(artworkKeys.indices)]
         val currentCoverReady = currentCover in readyCovers || currentCover in failedCovers
         val carouselInteraction = remember { MutableInteractionSource() }
+        val pointer = remember { CarouselPointerGuard() }
         val hovered by carouselInteraction.collectIsHoveredAsState()
         val dragged by state.interactionSource.collectIsDraggedAsState()
         val inputMode = LocalInputModeManager.current
@@ -348,10 +350,12 @@ internal fun AnimeFeaturedCarousel(
         val windowFocused = LocalWindowInfo.current.isWindowFocused
         val artworkActive = active && visible && resumed && windowFocused
         val autoAdvance = allowRotation && artworkActive && restore == null &&
-            !hovered && !dragged && !keyboardFocus && menuOwner == null
+            !hovered && !dragged && !pointer.pressed && !keyboardFocus && menuOwner == null
+        val latestAutoAdvance by rememberUpdatedState(autoAdvance)
         val settledPage = state.settledPage.coerceIn(entries.indices)
-        LaunchedEffect(autoAdvance, state, pageKeys, artworkKeys, settledPage, requestedKey) {
+        LaunchedEffect(autoAdvance, pointer.contact, state, pageKeys, artworkKeys, settledPage, requestedKey) {
             if (!autoAdvance || requestedKey != null) return@LaunchedEffect
+            val contact = pointer.contact
             while (true) {
                 snapshotFlow { !state.isScrollInProgress }.first { it }
                 delay(ANIME_FEATURED_INTERVAL_MILLIS)
@@ -362,7 +366,8 @@ internal fun AnimeFeaturedCarousel(
                 if (nextCover !in readyCovers && nextCover !in failedCovers) withTimeoutOrNull(1_500L) {
                     snapshotFlow { nextCover in readyCovers || nextCover in failedCovers }.first { it }
                 }
-                if (requestedKey != null || state.settledPage != settledPage) return@LaunchedEffect
+                if (!latestAutoAdvance || pointer.pressed || pointer.contact != contact || menuOwner != null ||
+                    requestedKey != null || state.settledPage != settledPage) return@LaunchedEffect
                 if (state.isScrollInProgress) continue
                 if (next == settledPage + 1) state.animateScrollToPage(next, animationSpec =
                     tween(MangaMotion.Enter, easing = MangaMotion.EnterEasing))
@@ -406,7 +411,7 @@ internal fun AnimeFeaturedCarousel(
                     Key.MoveEnd -> selectPage(entries.lastIndex)
                     else -> false
                 }
-            }.focusGroup()) {
+            }.focusGroup().then(pointer.modifier())) {
             HorizontalPager(state = state, beyondViewportPageCount = if (
                 artworkActive && (!personalized || allowRotation) && currentCoverReady) 1 else 0,
                 flingBehavior = fling, userScrollEnabled = active, key = pages.pageKey,
