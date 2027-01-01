@@ -17,7 +17,6 @@ import dev.mangaflow.platform.PlatformContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 
 private const val GALZY_NETWORK_SOURCE = "galgame-galzy"
 private const val GALZY_WORK_KEY = "galzy:"
@@ -273,7 +272,7 @@ private suspend fun galzyJson(client: NetworkClient, url: HttpUrl, payload: JSON
 private suspend fun <T : Any> withGalzyClient(context: PlatformContext, body: suspend (NetworkClient) -> T): T {
     val routing = DownloadRoutingStore.get(context)
     val route = routing.sourceSnapshot(GALZY_NETWORK_SOURCE)
-    return withTimeoutOrNull(15_000L) {
+    return withGalCatalogReadBudget(context) {
         val client = NetworkClient(route = route)
         try {
             val result = body(client)

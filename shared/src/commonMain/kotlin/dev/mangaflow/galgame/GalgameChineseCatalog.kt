@@ -15,7 +15,6 @@ import dev.mangaflow.net.HttpUrl.Companion.toHttpUrlOrNull
 import dev.mangaflow.platform.PlatformContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 
 private const val CNGAL_NETWORK_SOURCE = "galgame-cngal"
 private const val CNGAL_KEY = "cngal:"
@@ -366,7 +365,7 @@ private suspend fun <T> cnGalRead(
 ): T {
     val routing = DownloadRoutingStore.get(context)
     val route = routing.sourceSnapshot(CNGAL_NETWORK_SOURCE)
-    return withTimeoutOrNull(14_000L) {
+    return withGalCatalogReadBudget(context, 14_000L) {
         val http = AnimeHttp(CNGAL_NETWORK_SOURCE, route)
         try {
             val response = http.request(url, stage, sameOriginRedirects = true)

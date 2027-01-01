@@ -15,7 +15,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 
 private const val KUNGAL_NETWORK_SOURCE = "galgame-kungal"
 private const val KUNGAL_WORK_KEY = "kungal:"
@@ -455,7 +454,7 @@ internal suspend fun <T> readGalKungal(
     require(url.isHttps && url.port == 443 && url.host == kungalSite.host)
     val routing = DownloadRoutingStore.get(context)
     val route = routing.sourceSnapshot(KUNGAL_NETWORK_SOURCE)
-    return withTimeoutOrNull(12_000L) {
+    return withGalCatalogReadBudget(context, 12_000L) {
         val http = AnimeHttp(KUNGAL_NETWORK_SOURCE, route)
         try {
             val response = http.request(url, stage, method = method, sameOriginRedirects = true)

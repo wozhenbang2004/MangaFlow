@@ -18,7 +18,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 
 internal data class GalMetadata(
     val id: Int,
@@ -277,7 +276,7 @@ internal suspend fun searchGalMetadata(context: PlatformContext, query: String):
     val payload = JSONObject().put("keyword", keyword)
         .put("filter", JSONObject().put("type", JSONArray(listOf(GAME_SUBJECT_TYPE))))
 
-    return withTimeoutOrNull(15_000L) {
+    return withGalCatalogReadBudget(context) {
         // Share Bangumi's application user agent and anonymous HTTP handling. The
         // route belongs to this operation and does not depend on anime settings.
         val http = AnimeHttp(BANGUMI_PROVIDER, route)

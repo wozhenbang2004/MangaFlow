@@ -30,7 +30,6 @@ import dev.mangaflow.ui.motion.rememberTabLabelPixels
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.withTimeoutOrNull
 
 internal data class GalEditionCatalog(
     val editions: List<GalWorkEdition>,
@@ -75,7 +74,7 @@ internal fun rememberGalEditionCatalog(
         connectionIssue = offline || galOffline(context)
         if (connectionIssue) problem = "尚未联网读取发行目录。"
         else try {
-            val page = withTimeoutOrNull(14_000L) {
+            val page = withGalCatalogReadBudget(context, 14_000L) {
                 withGalReadLimit(GalSource.NEXTMOE) { loadGalCatalogEditions(context, game, cursor) }
             }
             currentCoroutineContext().ensureActive()

@@ -3,6 +3,9 @@ package dev.mangaflow.experience
 import dev.mangaflow.anime.AnimeDiscoveryProvider
 import dev.mangaflow.anime.animeIndexSearchBudgetMillis
 import dev.mangaflow.anime.readAnimeIndexWithinBudget
+import dev.mangaflow.galgame.galCatalogReadMillis
+import dev.mangaflow.galgame.galCatalogQueueBudgetMillis
+import dev.mangaflow.galgame.withGalCatalogReadBudget
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
@@ -15,6 +18,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class DiscoveryRuntimePreferencesTest {
@@ -119,6 +123,55 @@ class DiscoveryRuntimePreferencesTest {
             val entered = CompletableDeferred<Unit>()
             val cancelled = launch {
                 readAnimeIndexWithinBudget<String>(AnimeDiscoveryProvider.DOUBAN, defaults) {
+                    entered.complete(Unit)
+                    awaitCancellation()
+                }
+            }
+            entered.await()
+            cancelled.cancelAndJoin()
+            assertTrue(cancelled.isCancelled)
+        }
+    }
+
+    @Test
+    fun galCatalogueBudgetRetainsLegacyPerSourceAndQueueDeadlines() {
+        val defaults = ExperienceRuntimePreferences()
+        assertEquals(12_000L, galCatalogReadMillis(defaults, 12_000L))
+        assertEquals(14_000L, galCatalogReadMillis(defaults, 14_000L))
+        assertEquals(15_000L, galCatalogReadMillis(defaults))
+        assertEquals(18_000L, galCatalogQueueBudgetMillis(defaults))
+
+        val user = ExperienceRuntimeField.GAL_CATALOG_READ.withValue(defaults, 60)
+        val restored = runtimePreferencesFromJson(user.toJson())
+        assertEquals(60_000L, galCatalogReadMillis(restored, 12_000L))
+        assertEquals(60_000L, galCatalogReadMillis(restored, 14_000L))
+        assertEquals(60_000L, galCatalogReadMillis(restored))
+        assertEquals(63_000L, galCatalogQueueBudgetMillis(restored))
+        val shorter = defaults.copy(galCatalogReadSeconds = 1)
+        assertEquals(1_000L, galCatalogReadMillis(shorter, 12_000L))
+        assertEquals(18_000L, galCatalogQueueBudgetMillis(shorter))
+        val long = defaults.copy(galCatalogReadSeconds = Int.MAX_VALUE)
+        assertEquals(Int.MAX_VALUE.toLong() * 1_000L, galCatalogReadMillis(long))
+        assertEquals((Int.MAX_VALUE.toLong() + 3L) * 1_000L, galCatalogQueueBudgetMillis(long))
+    }
+
+    @Test
+    fun actualGalCatalogueReadBudgetUsesCustomDeadlineAndPreservesCancellation() = runBlocking {
+        withTimeout(10_000L) {
+            val defaults = ExperienceRuntimePreferences()
+            // The actual shared provider transport wrapper, not a simulated timer.
+            assertNull(withGalCatalogReadBudget(defaults.copy(galCatalogReadSeconds = 1), 12_000L) {
+                delay(1_350L)
+                "late"
+            })
+            assertEquals("valid", withGalCatalogReadBudget(defaults.copy(galCatalogReadSeconds = 3), 14_000L) {
+                delay(1_350L)
+                "valid"
+            })
+
+            val entered = CompletableDeferred<Unit>()
+            val cancelled = launch {
+                withGalCatalogReadBudget<String>(defaults) {
                     entered.complete(Unit)
                     awaitCancellation()
                 }

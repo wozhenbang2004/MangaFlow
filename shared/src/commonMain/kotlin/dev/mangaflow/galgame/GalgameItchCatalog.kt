@@ -15,7 +15,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 
 private const val ITCH_ROUTE = "galgame-itch"
 private const val ITCH_BROWSE = "https://itch.io/games/free/genre-visual-novel/html5/input-phone/platform-web"
@@ -53,7 +52,7 @@ internal suspend fun browseGalItch(context: PlatformContext, query: String, refr
                 .url("${ITCH_BROWSE}.xml")
                 .header("Accept", "application/rss+xml, application/xml, text/xml")
                 .build()
-            val items = withTimeoutOrNull(12_000L) {
+            val items = withGalCatalogReadBudget(context, 12_000L) {
                 val response = itchHttp.request(request, "itch.io 网页游戏目录", ITCH_BROWSE,
                     pinnedRoute = route, maximumBytes = ITCH_FEED_LIMIT)
                 withContext(Dispatchers.Default) { readItchFeed(response.text) }

@@ -13,7 +13,6 @@ import kotlinx.coroutines.IO
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 
 internal enum class GalSourceKind(val title: String) {
     RESOURCE("资源站"), RELEASE("发行与试玩"), METADATA("作品资料"),
@@ -240,7 +239,7 @@ internal suspend fun browseGalSource(
     val route = source.routeRevision()
     return try {
         // Include time queued behind a request from another pane, not just network time.
-        withTimeoutOrNull(18_000L) {
+        withGalCatalogQueueBudget(context) {
             withGalSourceRequest(source, owner, source.localCatalogue(term)) {
                 // The request may have waited behind another lookup while the account changed.
                 if (owner !== touchGalSessionChanges.value) GalSourceResults(emptyList(), "账户已变更，请重新搜索。")
