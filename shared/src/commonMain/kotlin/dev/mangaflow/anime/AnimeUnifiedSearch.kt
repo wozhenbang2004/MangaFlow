@@ -18,6 +18,7 @@ import dev.mangaflow.data.SourceException
 import dev.mangaflow.data.bodySourceSearchTerms
 import dev.mangaflow.data.searchFailureMessage
 import dev.mangaflow.data.titleFragments
+import dev.mangaflow.experience.ExperienceRuntimePreferences
 import dev.mangaflow.net.DownloadCategory
 import dev.mangaflow.net.DownloadRouteException
 import dev.mangaflow.net.DownloadRouteSnapshot
@@ -120,6 +121,7 @@ internal class AnimeUnifiedSearch(
     private val douban: DoubanAnimeRepository,
     private val sourceOrder: (String) -> Double,
     private var observed: Boolean = true,
+    private val runtimePreferences: () -> ExperienceRuntimePreferences = { ExperienceRuntimePreferences() },
 ) {
     private data class Route(val snapshot: DownloadRouteSnapshot?, val error: String? = null) {
         fun requireAvailable() = snapshot ?: throw DownloadRouteException(error ?: "网络线路不可用。")
@@ -335,14 +337,13 @@ internal class AnimeUnifiedSearch(
             try {
                 if (!current()) return@launch
                 route.requireAvailable()
-                val result = withTimeoutOrNull(if (state.catalogProvider == AnimeDiscoveryProvider.DOUBAN)
-                    CATALOG_TIMEOUT_MILLIS else SEARCH_TIMEOUT_MILLIS) {
+                val result = readAnimeIndexWithinBudget(state.catalogProvider, runtimePreferences()) {
                     if (state.catalogProvider == AnimeDiscoveryProvider.DOUBAN)
                         douban.searchWithPreview(state.query, page, forceRefresh, preview,
                             onVerified = if (state.indexOnly) null else ::showVerified)
                     else metadata.browse(AnimeBrowseMode.POPULAR, state.query, page, null, "", null,
                         forceRefresh = forceRefresh, onSearchPreview = preview)
-                } ?: error("番剧资料搜索超时，请重试。")
+                }
                 check(result.page == page) { "番剧资料返回了不同页码。" }
                 if (!current()) return@launch
                 val aliases = if (page == 1 && result.error == null) withContext(Dispatchers.Default) {
@@ -566,11 +567,19 @@ internal class AnimeUnifiedSearch(
 
     private fun nextPage(page: Int): Int? = page.takeIf { it < Int.MAX_VALUE }?.plus(1)
 
-    private companion object {
-        const val CATALOG_TIMEOUT_MILLIS = 24_000L
-        const val SEARCH_TIMEOUT_MILLIS = 15_000L
-    }
 }
+
+/** The outer directory budget must not silently truncate the existing configured Douban verification. */
+internal fun animeIndexSearchBudgetMillis(provider: AnimeDiscoveryProvider, runtime: ExperienceRuntimePreferences): Long =
+    when (provider) {
+        AnimeDiscoveryProvider.DOUBAN -> maxOf(24L, runtime.doubanSearchBudgetSeconds.toLong() + 6L) * 1_000L
+        else -> runtime.animeIndexSearchBudgetSeconds.toLong() * 1_000L
+    }
+
+internal suspend fun <T : Any> readAnimeIndexWithinBudget(
+    provider: AnimeDiscoveryProvider, runtime: ExperienceRuntimePreferences, load: suspend () -> T,
+): T = withTimeoutOrNull(animeIndexSearchBudgetMillis(provider, runtime)) { load() }
+    ?: error("番剧资料搜索超时，请重试。")
 
 internal fun animeSearchFailure(failure: Exception): String {
     if (failure is ExpiredAnimeSearchPage) return "分页已过期。重新查找会从第一页更新这份目录。"

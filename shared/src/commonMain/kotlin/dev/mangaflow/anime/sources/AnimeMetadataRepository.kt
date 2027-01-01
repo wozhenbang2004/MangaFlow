@@ -175,7 +175,7 @@ class AnimeMetadataRepository(context: PlatformContext) {
                     rows.isNotEmpty() && if (total >= 0) offset + rows.size < total else rows.size >= PAGE_SIZE)
             }
             checkRoute()
-            cache.write(key, encodePage(result), cacheGeneration)
+            cache.writeForDisplay(key, encodePage(result), cacheGeneration)
             checkRoute()
             result
         } finally { http.close() }

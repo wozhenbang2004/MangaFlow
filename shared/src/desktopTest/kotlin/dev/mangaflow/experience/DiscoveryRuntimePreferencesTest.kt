@@ -1,6 +1,12 @@
 package dev.mangaflow.experience
 
+import dev.mangaflow.anime.AnimeDiscoveryProvider
+import dev.mangaflow.anime.animeIndexSearchBudgetMillis
+import dev.mangaflow.anime.readAnimeIndexWithinBudget
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -8,6 +14,7 @@ import kotlinx.coroutines.yield
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 
 class DiscoveryRuntimePreferencesTest {
@@ -16,6 +23,7 @@ class DiscoveryRuntimePreferencesTest {
         val defaults = ExperienceRuntimePreferences()
         assertEquals(25, defaults.mangaListReadSeconds)
         assertEquals(8, defaults.animeDiscoveryReadSeconds)
+        assertEquals(15, defaults.animeIndexSearchBudgetSeconds)
         assertEquals(2, defaults.doubanDetailParallelism)
         assertEquals(20, defaults.novelFeedReadSeconds)
         assertEquals(15, defaults.galCatalogReadSeconds)
@@ -62,6 +70,62 @@ class DiscoveryRuntimePreferencesTest {
             val d = launch { gate.read(0) { zeroRelease.complete(Unit) } }
             d.join(); c.join()
             assertTrue(zeroRelease.isCompleted)
+        }
+    }
+
+    @Test
+    fun indexBudgetPreservesDefaultsAndRespectsLongerDoubanVerification() {
+        val defaults = ExperienceRuntimePreferences()
+        assertEquals(15_000L, animeIndexSearchBudgetMillis(AnimeDiscoveryProvider.BANGUMI, defaults))
+        assertEquals(24_000L, animeIndexSearchBudgetMillis(AnimeDiscoveryProvider.DOUBAN, defaults))
+        assertEquals(24_000L, animeIndexSearchBudgetMillis(AnimeDiscoveryProvider.DOUBAN,
+            defaults.copy(doubanSearchBudgetSeconds = 3)))
+        assertEquals(66_000L, animeIndexSearchBudgetMillis(AnimeDiscoveryProvider.DOUBAN,
+            defaults.copy(doubanSearchBudgetSeconds = 60)))
+        assertEquals((Int.MAX_VALUE.toLong() + 6L) * 1_000L,
+            animeIndexSearchBudgetMillis(AnimeDiscoveryProvider.DOUBAN,
+                defaults.copy(doubanSearchBudgetSeconds = Int.MAX_VALUE)))
+
+        val custom = ExperienceRuntimeField.ANIME_INDEX_SEARCH_BUDGET.withValue(defaults, 37)
+        assertEquals(37_000L, animeIndexSearchBudgetMillis(AnimeDiscoveryProvider.BANGUMI,
+            runtimePreferencesFromJson(custom.toJson())))
+        assertEquals(8, custom.animeDiscoveryReadSeconds)
+        assertEquals(18, custom.doubanSearchBudgetSeconds)
+    }
+
+    @Test
+    fun actualIndexDeadlineAllowsConfiguredWaitAndDoesNotErasePublishedPreview() = runBlocking {
+        withTimeout(10_000L) {
+            val defaults = ExperienceRuntimePreferences()
+            val preview = mutableListOf("previous")
+            val failure = assertFailsWith<IllegalStateException> {
+                readAnimeIndexWithinBudget(AnimeDiscoveryProvider.BANGUMI,
+                    defaults.copy(animeIndexSearchBudgetSeconds = 1)) {
+                    // A verified partial callback has already reached the existing owner.
+                    preview += "verified"
+                    delay(1_350L)
+                    "late"
+                }
+            }
+            assertTrue(failure.message.orEmpty().contains("超时"))
+            assertEquals(listOf("previous", "verified"), preview)
+            assertEquals("complete", readAnimeIndexWithinBudget(AnimeDiscoveryProvider.BANGUMI,
+                defaults.copy(animeIndexSearchBudgetSeconds = 3)) {
+                delay(1_350L)
+                "complete"
+            })
+
+            // External cancellation still belongs to the search owner, not a synthetic timeout.
+            val entered = CompletableDeferred<Unit>()
+            val cancelled = launch {
+                readAnimeIndexWithinBudget<String>(AnimeDiscoveryProvider.DOUBAN, defaults) {
+                    entered.complete(Unit)
+                    awaitCancellation()
+                }
+            }
+            entered.await()
+            cancelled.cancelAndJoin()
+            assertTrue(cancelled.isCancelled)
         }
     }
 }

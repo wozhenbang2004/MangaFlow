@@ -276,9 +276,11 @@ class AnimeController(private val context: PlatformContext, private val scope: C
     private val douban = DoubanAnimeRepository(context)
     private val sources = AnimeSourceRepository(context)
     private val lineHealth = AnimeLineHealthStore(context, scope)
-    private val unifiedSearch = AnimeUnifiedSearch(scope, metadata, sources, douban, ::searchSourceOrder, observed = false)
+    private val unifiedSearch = AnimeUnifiedSearch(scope, metadata, sources, douban, ::searchSourceOrder, observed = false,
+        runtimePreferences = { experience.state.value.runtime })
     // Looking up a catalogue reference must not cancel title sources or steal their page cursors.
-    private val referenceSearch = AnimeUnifiedSearch(scope, metadata, sources, douban, ::searchSourceOrder, observed = false)
+    private val referenceSearch = AnimeUnifiedSearch(scope, metadata, sources, douban, ::searchSourceOrder, observed = false,
+        runtimePreferences = { experience.state.value.runtime })
     private var observedReference: Boolean? = null
     internal fun observeCatalogueSearch(reference: Boolean?) {
         observedReference = reference
@@ -1608,7 +1610,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
 
     internal fun newPlaybackCatalogueSearch(panelScope: CoroutineScope): AnimePlaybackCatalogueSearch =
         AnimePlaybackCatalogueSearch(
-            AnimeUnifiedSearch(panelScope, metadata, sources, douban, ::searchSourceOrder),
+            AnimeUnifiedSearch(panelScope, metadata, sources, douban, ::searchSourceOrder,
+                runtimePreferences = { experience.state.value.runtime }),
             routing,
         )
 

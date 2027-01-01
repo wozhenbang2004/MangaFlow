@@ -83,6 +83,7 @@ data class ExperienceRuntimePreferences(
     // Legacy persisted name: now controls age-based disk expiry only. Capacity is independent.
     val automaticCleanup: Boolean = true,
     val evictionOrder: CacheEvictionOrder = CacheEvictionOrder.UNUSED_FIRST,
+    val animeIndexSearchBudgetSeconds: Int = 15,
 ) {
     val nextChapterPages: Int get() = nextChapterPageLimit ?: DEFAULT_NEXT_CHAPTER_PAGES
     val maxImageBytes: Long get() = maxImageMiB.toLong() * EXPERIENCE_MIB
@@ -113,6 +114,7 @@ enum class ExperienceRuntimeField(
     CHAPTER_TIMEOUT("目录等待", "秒", ExperienceRuntimeGroup.BACKGROUND, help = "下载目录准备请求的时间预算。"),
     CHECK_TIMEOUT("检查时限", "秒", ExperienceRuntimeGroup.BACKGROUND, help = "一轮线路检查的整体时间预算。"),
     ANIME_DISCOVERY_READ("番剧发现等待", "秒", ExperienceRuntimeGroup.DISCOVERY, help = "单次公开番剧目录或日历的读取等待；失败保留已有结果。"),
+    ANIME_INDEX_SEARCH_BUDGET("番剧主目录搜索总等待", "秒", ExperienceRuntimeGroup.DISCOVERY, help = "Bangumi 主目录每页搜索的整体等待；不改变来源命中与分页，失败保留已有结果。"),
     ANIME_DISCOVERY_RETRY("番剧发现重试等待", "秒", ExperienceRuntimeGroup.DISCOVERY, minimum = 0, help = "发现页自动重试允许的等待时长；0不在当前请求内等待重试，不会绕过服务端冷却。"),
     ANIME_SCORE_READ("番剧评分等待", "秒", ExperienceRuntimeGroup.DISCOVERY, help = "补充 AniList 作品身份及评分的等待时长。"),
     ANIME_DISCOVERY_PARALLEL("番剧发现来源并发", "个", ExperienceRuntimeGroup.DISCOVERY, minimum = 0, help = "同一发现仓库同时读取的实际目录请求数。0 保留原有并行策略。"),
@@ -128,7 +130,7 @@ enum class ExperienceRuntimeField(
     RANKING_IDENTITY_READ("漫画榜单关联等待", "秒", ExperienceRuntimeGroup.DISCOVERY, help = "榜单作品单个外部身份补充的等待时长，不影响榜单本身的读取。"),
     RANKING_BATCH_READ("漫画榜单身份总等待", "秒", ExperienceRuntimeGroup.DISCOVERY, help = "进入榜单作品详情时，补充身份资料的整体等待。"),
     DOUBAN_SEARCH_READ("豆瓣搜索页等待", "秒", ExperienceRuntimeGroup.DISCOVERY, help = "豆瓣番剧搜索初始列表等待。"),
-    DOUBAN_SEARCH_BUDGET("豆瓣校验总等待", "秒", ExperienceRuntimeGroup.DISCOVERY, help = "含首列表和详情分类核验的整体预算。"),
+    DOUBAN_SEARCH_BUDGET("豆瓣校验总等待", "秒", ExperienceRuntimeGroup.DISCOVERY, help = "含首列表和详情分类核验的整体预算；统一搜索另保留6秒收尾，外层最低24秒。"),
     DOUBAN_DETAIL_READ("豆瓣资料读取等待", "秒", ExperienceRuntimeGroup.DISCOVERY, help = "豆瓣番剧详情与目录的单次请求等待。"),
     DOUBAN_DETAIL_PARALLEL("豆瓣详情核验并发", "个", ExperienceRuntimeGroup.DISCOVERY, help = "同时核验番剧类别的实际请求数。"),
     GAL_CATALOG_READ("游戏来源读取等待", "秒", ExperienceRuntimeGroup.DISCOVERY, help = "Galgame 来源列表、资料与榜单 API 的读取预算。"),
@@ -177,6 +179,7 @@ enum class ExperienceRuntimeField(
         CHAPTER_PREPARATION -> p.chapterPreparationRequests; TILE_DECODES -> p.tileDecodeRequests
         CHAPTER_TIMEOUT -> p.chapterPreparationTimeoutSeconds; CHECK_TIMEOUT -> p.networkCheckTimeoutSeconds; IMAGE_CONNECT -> p.imageConnectSeconds; IMAGE_TOTAL -> p.imageTotalMinutes
         ANIME_DISCOVERY_READ -> p.animeDiscoveryReadSeconds; ANIME_DISCOVERY_RETRY -> p.animeDiscoveryInlineRetryBudgetSeconds
+        ANIME_INDEX_SEARCH_BUDGET -> p.animeIndexSearchBudgetSeconds
         ANIME_SCORE_READ -> p.animeScoreReadSeconds; RANKING_IDENTITY_READ -> p.rankingIdentityReadSeconds
         MANGA_LIST_READ -> p.mangaListReadSeconds
         MANGA_WARMUP_READ -> p.mangaWarmupReadSeconds
@@ -226,6 +229,7 @@ enum class ExperienceRuntimeField(
             CHAPTER_PREPARATION -> p.copy(chapterPreparationRequests = n); TILE_DECODES -> p.copy(tileDecodeRequests = n)
             CHAPTER_TIMEOUT -> p.copy(chapterPreparationTimeoutSeconds = n!!); CHECK_TIMEOUT -> p.copy(networkCheckTimeoutSeconds = n!!); IMAGE_CONNECT -> p.copy(imageConnectSeconds = n!!); IMAGE_TOTAL -> p.copy(imageTotalMinutes = n!!)
             ANIME_DISCOVERY_READ -> p.copy(animeDiscoveryReadSeconds = n!!); ANIME_DISCOVERY_RETRY -> p.copy(animeDiscoveryInlineRetryBudgetSeconds = n!!)
+            ANIME_INDEX_SEARCH_BUDGET -> p.copy(animeIndexSearchBudgetSeconds = n!!)
             ANIME_SCORE_READ -> p.copy(animeScoreReadSeconds = n!!); RANKING_IDENTITY_READ -> p.copy(rankingIdentityReadSeconds = n!!)
             MANGA_LIST_READ -> p.copy(mangaListReadSeconds = n!!)
             MANGA_WARMUP_READ -> p.copy(mangaWarmupReadSeconds = n!!)
