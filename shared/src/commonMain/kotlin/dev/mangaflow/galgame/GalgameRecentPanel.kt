@@ -49,13 +49,14 @@ private fun recentGames(
     return selected
 }
 
-internal enum class GalShelfPage(val title: String) { RECENT("继续游戏"), LOCAL("本机入口"), PICKS("为你选") }
+internal enum class GalShelfPage(val title: String) { RECENT("继续游戏"), LOCAL("本机入口"), RUNNING("运行中"), PICKS("为你选") }
 
 @Composable
 internal fun GalRecentPanel(
     library: GalGameLibrary, checks: GalAppChecks, hidden: Set<String>, authorized: Boolean,
     enabled: Boolean, page: GalShelfPage, personalPicks: Boolean, catalog: List<GalCatalogGroup>,
     retrying: Boolean, onRetry: () -> Unit,
+    runningActions: List<GalWindowLink>,
     onPage: (GalShelfPage) -> Unit, onDismiss: () -> Unit, onLibrary: (() -> Unit)?,
     onCatalog: (GalCatalogGroup) -> Unit,
     onChoose: (GalGame, GalRunningSession?, Boolean) -> Unit,
@@ -64,11 +65,15 @@ internal fun GalRecentPanel(
         footerInHeader = true, footer = if (onLibrary == null) null else ({
             MotionTextButton(onClick = onLibrary, enabled = enabled) { Text("打开游戏库") }
         })) {
-        val pages = GalShelfPage.entries.filter { it != GalShelfPage.PICKS || personalPicks }
+        val pages = GalShelfPage.entries.filter {
+            (it != GalShelfPage.PICKS || personalPicks) &&
+                (it != GalShelfPage.RUNNING || runningActions.isNotEmpty() || page == GalShelfPage.RUNNING)
+        }
         CollectionTabs(pages.map { it.title }, pages.indexOf(page).coerceAtLeast(0),
             { onPage(pages[it]) }, Modifier.fillMaxWidth(), enabled = enabled)
         val items = library.items
         when {
+            page == GalShelfPage.RUNNING -> GalRunningRows(runningActions, enabled)
             retrying -> GalLoadingLine("正在重新读取游戏库…")
             library.unreadable -> {
                 Text("暂时无法读取游戏库，已有记录已保留。")
@@ -183,6 +188,35 @@ private fun GalRecentRows(
                 if (local && shown < games.size) MotionTextButton(onClick = { shown += 10 }, enabled = enabled) {
                     Text("更多本机入口 · $shown / ${games.size}")
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun GalRunningRows(links: List<GalWindowLink>, enabled: Boolean) {
+    if (links.isEmpty()) {
+        Text("暂无可控的运行中游戏窗口。外部交接启动的游戏请在原窗口保存并关闭。")
+        return
+    }
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        for (link in links) key(link.session.windowToken) {
+            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(link.title, style = MaterialTheme.typography.titleSmall, maxLines = 2,
+                    overflow = TextOverflow.Ellipsis)
+                Text("本次运行 ${rememberGalElapsed(link.session.elapsedMillis)}",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    MotionTextButton(onClick = link.resume, enabled = enabled && link.enabled,
+                        modifier = Modifier.weight(1f).heightIn(min = 44.dp)) { Text("回到游戏") }
+                    val close = link.close
+                    if (close != null) MotionTextButton(onClick = close,
+                        enabled = enabled && link.enabled && !link.closing,
+                        modifier = Modifier.weight(1f).heightIn(min = 44.dp)) {
+                        Text(if (link.closing) "等待游戏确认…" else "退出游戏")
+                    }
+                }
+                if (link.close == null) Text("请在游戏窗口保存并退出。", style = MaterialTheme.typography.bodySmall)
             }
         }
     }

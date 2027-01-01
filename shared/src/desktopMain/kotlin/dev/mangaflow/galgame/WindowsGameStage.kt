@@ -423,8 +423,10 @@ internal fun WindowsGameStage(viewport: GameViewport, title: String, elapsed: ()
                             }
                         }
                     }
-                    GameWindowAction(if (exiting) "正在退出" else "退出游戏", Icons.Outlined.Close,
-                        compact = compact || !besideTitle, enabled = !leaving && !exiting) {
+                    // Keep a written exit affordance whenever there is room, even on the compact stage.
+                    val exitTextFits = maxWidth >= 320.dp * scale
+                    GameWindowAction(if (exiting) "正在退出" else if (besideTitle) "退出游戏" else "退出", Icons.Outlined.Close,
+                        compact = !exitTextFits, enabled = !leaving && !exiting) {
                         if (!leaving && !exiting) {
                             scope.launch(start = CoroutineStart.UNDISPATCHED) {
                                 try {

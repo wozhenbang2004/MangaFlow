@@ -1410,15 +1410,22 @@ internal fun GalgameWorkspace(
 
     // The public catalogue keeps window titles behind a deliberate “本机续玩” action.
     // Library tabs can return to their original window, never a replacement process.
-    val runningActions = mutableListOf<GalWindowLink>()
-    if (!discover) for (id in library.activeSessions) {
+    val runningPanelActions = mutableListOf<GalWindowLink>()
+    // The explicit running panel is also reachable from Discover without exposing titles there.
+    val runningActionOwner = remember(shelf, stageAvailable, view, accountRevision) { Any() }
+    val currentRunningActionOwner by rememberUpdatedState(runningActionOwner)
+    fun ownsRunningActions() = currentRunningActionOwner === runningActionOwner &&
+        workspaceActive && !working && viewName == view.name &&
+        (stageAvailable || shelf == GalShelfPage.RUNNING && toolsClosed && !storageOpen &&
+            selectedOnlineDetail == null && lifecycle.isAtLeast(Lifecycle.State.STARTED))
+    for (id in library.activeSessions) {
         val game = recordsById[id]?.takeIf { it.todayVisible(hiddenSources, touchGalConfigured) } ?: continue
         val live = library.runningGame(id)?.takeIf { it.display != null } ?: continue
         val identity = listOfNotNull(game.title, game.libraryBuildLabel()).joinToString(" · ")
         val closing = key(live.windowToken) { live.exit?.pending?.collectAsState()?.value == true }
         val close = live.exit?.let { exit ->
             {
-                if (stageAvailable && !working && !exit.pending.value && library.runningGame(id) === live &&
+                if (ownsRunningActions() && !exit.pending.value && library.runningGame(id) === live &&
                     currentRecords[id] == game && touchGalSessionChanges.value === accountRevision &&
                     game.todayVisible(hiddenSources, touchGalConfigured)) {
                     // Only this session is busy. The library and other games remain usable
@@ -1437,10 +1444,13 @@ internal fun GalgameWorkspace(
                 Unit
             }
         }
-        runningActions += GalWindowLink(live, identity, enabled = !working, closing = closing, close = close) {
-            if (stageAvailable && !working) {
+        runningPanelActions += GalWindowLink(live, identity, enabled = !working, closing = closing, close = close) {
+            if (ownsRunningActions()) {
                 if (library.runningGame(id) === live && currentRecords[id] == game && touchGalSessionChanges.value === accountRevision &&
-                    game.todayVisible(hiddenSources, touchGalConfigured)) session.frontWindow = live.windowToken
+                    game.todayVisible(hiddenSources, touchGalConfigured)) {
+                    shelf = null
+                    session.frontWindow = live.windowToken
+                }
                 else notify("原游戏窗口已关闭。")
             }
         }
@@ -1484,7 +1494,9 @@ internal fun GalgameWorkspace(
                 }
                 true
             },
-            runningActions = runningActions,
+            runningActions = if (discover) emptyList() else runningPanelActions,
+            runningCount = runningPanelActions.size,
+            onRunningGames = { if (stageAvailable && !working) shelf = GalShelfPage.RUNNING },
             catalogCards = catalogCards, localSelection = localSelection,
             shelfLabels = localResults?.shelfLabels.orEmpty(),
             discoveryFilter = discoveryFilter,
@@ -1791,6 +1803,7 @@ internal fun GalgameWorkspace(
         val offered = if (discover && !searching && discoveryFilter == GalDiscoveryFilter.ALL) groups else emptyList()
         GalRecentPanel(library, installationChecks, hiddenSources, touchGalConfigured, enabled = canChoose(),
             page = page, personalPicks = personalPicks, catalog = offered,
+            runningActions = runningPanelActions,
             retrying = retryingLibrary, onRetry = { if (canChoose()) retryLibrary() },
             onPage = { if (canChoose() && (it != GalShelfPage.PICKS || personalPicks)) shelf = it },
             onDismiss = { if (currentPanel === panelOwner) shelf = null },

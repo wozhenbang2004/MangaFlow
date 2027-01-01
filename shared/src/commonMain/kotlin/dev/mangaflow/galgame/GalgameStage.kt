@@ -381,6 +381,8 @@ internal fun GalgameStage(
     onControllerBack: () -> Unit = {},
     desktopProfileNavigation: (@Composable () -> Unit)? = null,
     runningActions: List<GalWindowLink> = emptyList(),
+    runningCount: Int = 0,
+    onRunningGames: () -> Unit = {},
     installedAction: @Composable (GalGame) -> String?,
     onPlayInstalled: (GalGame) -> Unit = {},
     onExpandSearch: (() -> Unit)? = null,
@@ -881,6 +883,8 @@ internal fun GalgameStage(
                 },
                 discoveryLayout = discoveryLayout,
                 runningActions = runningActions,
+                runningCount = runningCount,
+                onRunningGames = onRunningGames,
                 onRecentGames = onRecentGames,
                 onPicks = onPicks,
                 galleryOpen = galleryOpen,
@@ -1793,6 +1797,8 @@ private fun GalStageHeader(
     onClearLibrary: () -> Unit,
     discoveryLayout: GalDiscoveryLayout?,
     runningActions: List<GalWindowLink>,
+    runningCount: Int,
+    onRunningGames: () -> Unit,
     onRecentGames: () -> Unit,
     onPicks: (() -> Unit)?,
     galleryOpen: Boolean,
@@ -2214,6 +2220,20 @@ private fun GalStageHeader(
             }
         }
         if (!inlineTabs && !showSearch) Controls { Box(Modifier.weight(1f)) { Tabs() } }
+        if (runningCount > 0) Controls {
+            MotionTextButton(onClick = onRunningGames, enabled = active && !busy,
+                modifier = Modifier.weight(1f).heightIn(min = 44.dp),
+                contentPadding = PaddingValues(horizontal = 8.dp)) {
+                Icon(Icons.Outlined.SportsEsports, null, Modifier.size(18.dp), tint = ink)
+                Spacer(Modifier.width(6.dp))
+                Text("运行中 $runningCount 个游戏", color = ink, style = MaterialTheme.typography.labelLarge)
+            }
+            val single = runningActions.singleOrNull()
+            if (single?.close != null) MotionTextButton(onClick = single.close, enabled = active && single.enabled && !single.closing,
+                modifier = Modifier.heightIn(min = 44.dp), contentPadding = PaddingValues(horizontal = 10.dp)) {
+                Text(if (single.closing) "等待退出…" else "退出游戏", color = ink)
+            }
+        }
     }
     LaunchedEffect(searchInput, showSearch, active, inputPlaced, focusPending, returningToGame) {
         if (!active) return@LaunchedEffect

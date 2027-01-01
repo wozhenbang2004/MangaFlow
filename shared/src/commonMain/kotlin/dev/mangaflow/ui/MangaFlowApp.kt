@@ -1902,7 +1902,12 @@ private fun MangaFlowContent(
         if (drawerAction !== previous) drawerAction?.zoneSelectionAt = start
     }
     val desktopZones = if (desktop) zones.map { module ->
-        val label = if (module == ContentModule.ADULT) "成人漫画" else module.title
+        val label = when {
+            module == ContentModule.ADULT -> "成人漫画"
+            module == ContentModule.GALGAME && galLibrary.value.activeSessions.any { galLibrary.value.runningGame(it)?.display != null } ->
+                "${module.title} · 运行中"
+            else -> module.title
+        }
         DesktopZone(label, module.icon, module == owningModule, activity = {
             CoreActivity(model.downloads, compactController, profileIncludes, profileExcludes)
         }) { selectZone(module) }
