@@ -6,9 +6,12 @@ import dev.mangaflow.anime.AnimeTagDirectoryPage
 import dev.mangaflow.anime.animeDiscoveryGenreLabels
 import dev.mangaflow.anime.animeDoubanGenreLabels
 import dev.mangaflow.experience.ContentCacheKind
+import dev.mangaflow.experience.ExperiencePolicyStore
+import dev.mangaflow.experience.ExperienceRuntimePreferences
 import dev.mangaflow.json.JSONObject
 import dev.mangaflow.net.DownloadCategory
 import dev.mangaflow.net.DownloadRouteException
+import dev.mangaflow.net.DownloadRouteSnapshot
 import dev.mangaflow.net.DownloadRoutingStore
 import dev.mangaflow.net.NetworkFailureKind
 import dev.mangaflow.net.NetworkTransferException
@@ -22,7 +25,12 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 /** Provider-owned directories; their cursors never share the work-results pagination. */
-internal class AnimeTagDirectoryRepository(context: PlatformContext) {
+internal class AnimeTagDirectoryRepository(
+    context: PlatformContext,
+    private val runtimePreferences: () -> ExperienceRuntimePreferences = { ExperiencePolicyStore.get(context).state.value.runtime },
+    private val readResponse: suspend (AnimeDiscoveryProvider, Int, DownloadRouteSnapshot) -> JSONObject =
+        { provider, offset, route -> fetchDirectory(provider, offset, route) },
+) {
     init { DownloadRoutingStore.get(context) }
     private val cache = AnimeMetadataCache.get(context)
 
@@ -62,19 +70,11 @@ internal class AnimeTagDirectoryRepository(context: PlatformContext) {
             }
         }
 
-        val http = AnimeHttp(source, route)
         try {
             checkScope()
-            val response = withTimeoutOrNull(READ_TIMEOUT_MILLIS) {
-                when (provider) {
-                    AnimeDiscoveryProvider.BANGUMI -> http.json(
-                        animePublicUrl("https://next.bgm.tv/p1/channels/2/tags").newBuilder()
-                            .addQueryParameter("limit", BANGUMI_PAGE_SIZE.toString())
-                            .addQueryParameter("offset", offset.toString()).build(), AnimeSourceStage.METADATA)
-                    AnimeDiscoveryProvider.ANILIST -> http.json(ANILIST_API, AnimeSourceStage.METADATA, "POST",
-                        JSONObject().put("query", ANILIST_DIRECTORY_QUERY))
-                    AnimeDiscoveryProvider.DOUBAN -> error("豆瓣标签由现有目录提供。")
-                }
+            val readMillis = runtimePreferences().animeDiscoveryReadSeconds.toLong() * 1_000L
+            val response = withTimeoutOrNull(readMillis) {
+                readResponse(provider, offset, route)
             } ?: throw AnimeSourceException(source, AnimeSourceStage.METADATA,
                 "读取标签目录超时，请稍后重试。",
                 cause = NetworkTransferException(NetworkFailureKind.RESPONSE_TIMEOUT, "读取标签目录超时"))
@@ -84,7 +84,7 @@ internal class AnimeTagDirectoryRepository(context: PlatformContext) {
             val encoded = response.toString()
             currentCoroutineContext().ensureActive()
             checkScope()
-            cache.write(key, encoded, generation)
+            cache.writeForDisplay(key, encoded, generation)
             checkScope()
             result
         } catch (cancel: CancellationException) {
@@ -96,7 +96,7 @@ internal class AnimeTagDirectoryRepository(context: PlatformContext) {
         } catch (failure: Exception) {
             throw AnimeSourceException(source, AnimeSourceStage.METADATA,
                 "标签目录没有返回完整的预期数据，请稍后重试。", cause = failure)
-        } finally { http.close() }
+        }
     }
 
     private fun decode(provider: AnimeDiscoveryProvider, document: JSONObject, offset: Int): AnimeTagDirectoryPage =
@@ -167,15 +167,29 @@ internal class AnimeTagDirectoryRepository(context: PlatformContext) {
     private fun invalidDirectory(provider: AnimeDiscoveryProvider) = AnimeSourceException(sourceId(provider),
         AnimeSourceStage.METADATA, "标签目录的数据结构不完整，请稍后重试。")
 
-    private fun sourceId(provider: AnimeDiscoveryProvider): String = when (provider) {
-        AnimeDiscoveryProvider.BANGUMI -> BANGUMI_PROVIDER
-        AnimeDiscoveryProvider.ANILIST -> ANILIST_PROVIDER
-        AnimeDiscoveryProvider.DOUBAN -> DOUBAN_PROVIDER
-    }
-
     private companion object {
         const val BANGUMI_PAGE_SIZE = 100
-        const val READ_TIMEOUT_MILLIS = 8_000L
         const val ANILIST_DIRECTORY_QUERY = "query AnimeTagDirectory { GenreCollection MediaTagCollection { name isAdult } }"
+
+        fun sourceId(provider: AnimeDiscoveryProvider): String = when (provider) {
+            AnimeDiscoveryProvider.BANGUMI -> BANGUMI_PROVIDER
+            AnimeDiscoveryProvider.ANILIST -> ANILIST_PROVIDER
+            AnimeDiscoveryProvider.DOUBAN -> DOUBAN_PROVIDER
+        }
+
+        suspend fun fetchDirectory(provider: AnimeDiscoveryProvider, offset: Int, route: DownloadRouteSnapshot): JSONObject {
+            val http = AnimeHttp(sourceId(provider), route)
+            return try {
+                when (provider) {
+                    AnimeDiscoveryProvider.BANGUMI -> http.json(
+                        animePublicUrl("https://next.bgm.tv/p1/channels/2/tags").newBuilder()
+                            .addQueryParameter("limit", BANGUMI_PAGE_SIZE.toString())
+                            .addQueryParameter("offset", offset.toString()).build(), AnimeSourceStage.METADATA)
+                    AnimeDiscoveryProvider.ANILIST -> http.json(ANILIST_API, AnimeSourceStage.METADATA, "POST",
+                        JSONObject().put("query", ANILIST_DIRECTORY_QUERY))
+                    AnimeDiscoveryProvider.DOUBAN -> error("豆瓣标签由现有目录提供。")
+                }
+            } finally { http.close() }
+        }
     }
 }
