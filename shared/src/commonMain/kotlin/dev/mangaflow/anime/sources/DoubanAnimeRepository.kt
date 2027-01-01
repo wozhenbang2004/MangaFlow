@@ -252,7 +252,7 @@ class DoubanAnimeRepository(private val context: PlatformContext) {
         }
         val fetchedAt = wallTimeMillis()
         val result = parseBrowse(payload, query, page, fetchedAt)
-        cache.write(key, JSONObject().put("payload", payload).put("fetchedAt", fetchedAt).toString(), generation)
+        cache.writeForDisplay(key, JSONObject().put("payload", payload).put("fetchedAt", fetchedAt).toString(), generation)
         checkScope(requestedRoute, generation, catalogue = true)
         result
     }

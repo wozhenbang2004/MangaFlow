@@ -245,7 +245,7 @@ class AnimeDiscoveryRepository(private val context: PlatformContext) {
             val result = withContext(Dispatchers.Default) { decode(response, query, page) }
             val encoded = withContext(Dispatchers.Default) { response.toString() }
             checkRoute(query, route)
-            cache.write(cacheKey(query, page, route), encoded, generation)
+            cache.writeForDisplay(cacheKey(query, page, route), encoded, generation)
             result
         } catch (cancel: CancellationException) {
             throw cancel
