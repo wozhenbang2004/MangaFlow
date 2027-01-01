@@ -386,6 +386,7 @@ internal fun WindowsGameStage(viewport: GameViewport, title: String, elapsed: ()
             val short = maxHeight < 300.dp * scale
             val compact = short || maxWidth < 540.dp * scale
             val besideTitle = maxWidth >= (if (compact) 440.dp else 720.dp) * scale
+            val exitTextFits = maxWidth >= 320.dp * scale
             val notice = Modifier.semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite }
             Column(Modifier.fillMaxSize().onFocusChanged { controlsFocused = it.hasFocus }.focusGroup()) {
                 Row(Modifier.fillMaxWidth().padding(horizontal = if (compact) 4.dp else 12.dp),
@@ -424,7 +425,6 @@ internal fun WindowsGameStage(viewport: GameViewport, title: String, elapsed: ()
                         }
                     }
                     // Keep a written exit affordance whenever there is room, even on the compact stage.
-                    val exitTextFits = maxWidth >= 320.dp * scale
                     GameWindowAction(if (exiting) "正在退出" else if (besideTitle) "退出游戏" else "退出", Icons.Outlined.Close,
                         compact = !exitTextFits, enabled = !leaving && !exiting) {
                         if (!leaving && !exiting) {
