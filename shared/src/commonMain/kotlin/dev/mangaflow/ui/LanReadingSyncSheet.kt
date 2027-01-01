@@ -61,6 +61,8 @@ import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTextButton
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -515,6 +517,8 @@ private class GitHubReadingEditor {
     var busy by mutableStateOf(false)
     var message by mutableStateOf<String?>(null)
     var failed by mutableStateOf(false)
+    var cancelling by mutableStateOf(false)
+    var running: Job? = null
 }
 
 @Composable
@@ -567,27 +571,48 @@ private fun GitHubReadingPanel(controller: LanReadingSyncController, state: LanR
             val token = editor.token.trim()
             val key = editor.key.trim()
             editor.busy = true
+            editor.cancelling = false
             editor.message = null
             editor.revealKey = false
-            scope.launch {
+            // Enter the cleanup block before returning control to another UI action.
+            // A synchronous validation failure can finish before launch returns.
+            val operation = scope.launch(start = CoroutineStart.UNDISPATCHED) {
                 try {
                     editor.message = controller.synchronizePrivateGitHub(repository, token, key)
                     editor.failed = false
-                } catch (cancel: CancellationException) { throw cancel }
-                catch (failure: GitHubReadingSyncFailure) {
+                } catch (cancel: CancellationException) {
+                    if (editor.cancelling) {
+                        editor.message = "已停止本次等待。本机已合并的记录仍保留；GitHub 提交结果尚未确认，可能已成功。再次同步会先读取远端记录。"
+                        editor.failed = false
+                    }
+                    throw cancel
+                } catch (failure: GitHubReadingSyncFailure) {
                     editor.message = failure.message
                     editor.failed = true
                 } catch (_: Exception) {
                     editor.message = "同步未完成，请重新核对网络和私有仓库设置。"
                     editor.failed = true
-                } finally { editor.busy = false }
+                } finally {
+                    editor.running = null
+                    editor.cancelling = false
+                    editor.busy = false
+                }
             }
+            if (editor.busy) editor.running = operation
         }, modifier = Modifier.fillMaxWidth(),
             enabled = editable && editor.repository.isNotBlank() && editor.token.isNotBlank() && editor.key.isNotBlank()) {
-            Text(if (editor.busy) "正在读取与合并…" else "读取并双向合并加密记录")
+            Text(if (editor.cancelling) "正在停止等待…" else if (editor.busy) "正在读取与合并…" else "读取并双向合并加密记录")
         }
+        if (editor.busy) MotionTextButton(onClick = {
+            if (accepting() && !editor.cancelling) {
+                editor.running?.takeIf { it.isActive }?.let { operation ->
+                    editor.cancelling = true
+                    operation.cancel()
+                }
+            }
+        }, enabled = !editor.cancelling) { Text("停止本次等待") }
         editor.message?.let { text ->
-            Text(text, style = MaterialTheme.typography.bodySmall,
+            Text(text, Modifier.semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.bodySmall,
                 color = if (editor.failed) colors.error else colors.onSurfaceVariant)
         }
     }

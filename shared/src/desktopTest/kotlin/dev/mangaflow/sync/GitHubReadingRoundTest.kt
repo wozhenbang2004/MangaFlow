@@ -3,6 +3,7 @@ package dev.mangaflow.sync
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
@@ -173,6 +174,57 @@ class GitHubReadingRoundTest {
         assertEquals(2, reads)
         assertEquals(2, writes)
         assertEquals(local.projection(sources), decode(requireNotNull(remote.payload)).projection(sources))
+    }
+
+    @Test
+    fun cancelledAcknowledgmentKeepsTheLocalMergeAndRereadsAcceptedRemoteWithoutAnotherPut() = runBlocking {
+        withTimeout(10_000L) {
+            val transactions = Mutex()
+            val round = GitHubReadingRound(transactions)
+            var local = sample('b', "book-1", false)
+            var remote = GitHubReadingDocument(wire(sample('a', "book-2", true)), "1".repeat(40))
+            var reads = 0
+            var writes = 0
+            val accepted = CompletableDeferred<Unit>()
+            val receipt = CompletableDeferred<Unit>()
+
+            suspend fun sync() = round.synchronize(
+                read = { reads++; remote },
+                prepare = { document ->
+                    local = local.merge(decode(requireNotNull(document.payload)), sources)
+                    GitHubReadingPlan(wire(local)) { true }
+                },
+                write = { payload, original, allowed ->
+                    assertSame(remote, original)
+                    assertTrue(allowed())
+                    assertEquals(1, ++writes, "Retry must not write an already accepted identical snapshot")
+                    // Fake remote accepts the change, but the client has no receipt yet.
+                    remote = GitHubReadingDocument(payload, "2".repeat(40))
+                    accepted.complete(Unit)
+                    receipt.await()
+                },
+            )
+            val first = launch(start = CoroutineStart.UNDISPATCHED) { sync() }
+            try {
+                accepted.await()
+                // Other local/LAN operations must not be held by the canceled cloud wait.
+                withTimeout(2_000L) { transactions.withLock { assertEquals(2, local.records.size) } }
+                assertFalse(receipt.isCompleted)
+                first.cancelAndJoin()
+                assertTrue(first.isCancelled)
+                assertEquals(2, local.records.size)
+                assertEquals(wire(local), remote.payload)
+                // A new manual round rereads and compares the accepted snapshot, rather
+                // than automatically retrying PUT against the old SHA.
+                assertEquals(GitHubReadingRoundResult.ALIGNED, sync())
+                assertEquals(2, reads)
+                assertEquals(1, writes)
+                assertEquals(local.projection(sources), decode(requireNotNull(remote.payload)).projection(sources))
+            } finally {
+                receipt.complete(Unit)
+                first.cancelAndJoin()
+            }
+        }
     }
 
     @Test
