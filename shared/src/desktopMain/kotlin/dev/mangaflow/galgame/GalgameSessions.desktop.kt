@@ -44,8 +44,9 @@ internal fun desktopGalRunningSession(viewport: GameViewport, hostScope: Corouti
         val terminal = stoppedAt.get()
         if (terminal >= 0L) terminal else now
     }
+    val exit = GalSessionExit(requestClose)
     return GalRunningSession(elapsed, completion, exitCode = { runCatching { process.exitValue() }.getOrNull() },
-        requestClose = requestClose) { title, release ->
-        WindowsGameStage(viewport, title, elapsed, release)
+        exit = exit) { title, release ->
+        WindowsGameStage(viewport, title, elapsed, exit, release)
     }
 }

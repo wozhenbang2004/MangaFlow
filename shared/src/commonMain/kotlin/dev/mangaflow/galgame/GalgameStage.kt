@@ -2183,7 +2183,8 @@ private fun GalStageHeader(
                                 add(ActionMenuEntry("回到游戏 · $duration · ${window.title}", enabled = window.enabled,
                                     icon = Icons.Outlined.SportsEsports, onClick = window.resume))
                                 window.close?.let { close ->
-                                    add(ActionMenuEntry("退出游戏 · ${window.title}", enabled = window.enabled,
+                                    val label = if (window.closing) "正在退出 · ${window.title}" else "退出游戏 · ${window.title}"
+                                    add(ActionMenuEntry(label, enabled = window.enabled && !window.closing,
                                         icon = Icons.Outlined.Close, onClick = close))
                                 }
                             }

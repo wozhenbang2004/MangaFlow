@@ -31,6 +31,7 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.key
 import androidx.compose.runtime.movableContentOf
 import androidx.compose.runtime.mutableStateMapOf
@@ -1409,29 +1410,34 @@ internal fun GalgameWorkspace(
 
     // The public catalogue keeps window titles behind a deliberate “本机续玩” action.
     // Library tabs can return to their original window, never a replacement process.
-    val runningActions = if (discover) emptyList() else library.activeSessions.mapNotNull { id ->
-        val game = recordsById[id]?.takeIf { it.todayVisible(hiddenSources, touchGalConfigured) } ?: return@mapNotNull null
-        val live = library.runningGame(id)?.takeIf { it.display != null } ?: return@mapNotNull null
+    val runningActions = mutableListOf<GalWindowLink>()
+    if (!discover) for (id in library.activeSessions) {
+        val game = recordsById[id]?.takeIf { it.todayVisible(hiddenSources, touchGalConfigured) } ?: continue
+        val live = library.runningGame(id)?.takeIf { it.display != null } ?: continue
         val identity = listOfNotNull(game.title, game.libraryBuildLabel()).joinToString(" · ")
-        val close = live.requestClose?.let { request ->
+        val closing = key(live.windowToken) { live.exit?.pending?.collectAsState()?.value == true }
+        val close = live.exit?.let { exit ->
             {
-                if (stageAvailable && !working && library.runningGame(id) === live &&
+                if (stageAvailable && !working && !exit.pending.value && library.runningGame(id) === live &&
                     currentRecords[id] == game && touchGalSessionChanges.value === accountRevision &&
                     game.todayVisible(hiddenSources, touchGalConfigured)) {
-                    working = true
-                    scope.launch {
+                    // Only this session is busy. The library and other games remain usable
+                    // while this engine presents its own save/exit dialog.
+                    scope.launch(start = CoroutineStart.UNDISPATCHED) {
                         try {
-                            if (request()) notify("游戏进程已退出，正在结算本次游玩与存档。")
-                            else notify("游戏进程仍在运行。可在游戏窗口保存并确认退出。")
+                            when (exit.request()) {
+                                GalSessionExitResult.EXITED -> notify("「$identity」进程已退出，正在结算本次游玩与存档。")
+                                GalSessionExitResult.STILL_RUNNING -> notify("「$identity」仍在运行。可在游戏窗口保存并确认退出。")
+                                GalSessionExitResult.ALREADY_REQUESTED -> Unit
+                            }
                         } catch (cancel: CancellationException) { throw cancel }
-                        catch (_: Exception) { notify("未能确认退出。请在游戏窗口保存并退出。") }
-                        finally { working = false }
+                        catch (_: Exception) { notify("未能确认「$identity」退出。请在游戏窗口保存并退出。") }
                     }
                 }
                 Unit
             }
         }
-        GalWindowLink(live, identity, enabled = !working, close = close) {
+        runningActions += GalWindowLink(live, identity, enabled = !working, closing = closing, close = close) {
             if (stageAvailable && !working) {
                 if (library.runningGame(id) === live && currentRecords[id] == game && touchGalSessionChanges.value === accountRevision &&
                     game.todayVisible(hiddenSources, touchGalConfigured)) session.frontWindow = live.windowToken

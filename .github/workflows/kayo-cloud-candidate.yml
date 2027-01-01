@@ -30,8 +30,8 @@ jobs:
         with:
           packages: 'platform-tools platforms;android-37.2 build-tools;36.0.0'
           log-accepted-android-sdk-licenses: false
-      - name: Compile desktop and run focused sync and discovery regressions
+      - name: Compile desktop and run focused sync, game session and discovery regressions
         run: |
           chmod +x gradlew
           ./gradlew --no-daemon --console=plain --max-workers=2 -Pkotlin.daemon.jvmargs=-Xmx6g \
-            -PmangaRunDesktopTests=true :shared:desktopTest --tests 'dev.mangaflow.sync.GitHubReadingCryptoTest' --tests 'dev.mangaflow.sync.GitHubReadingRoundTest' --tests 'dev.mangaflow.experience.DiscoveryRuntimePreferencesTest'
+            -PmangaRunDesktopTests=true :shared:desktopTest --tests 'dev.mangaflow.sync.GitHubReadingCryptoTest' --tests 'dev.mangaflow.sync.GitHubReadingRoundTest' --tests 'dev.mangaflow.galgame.GalSessionExitTest' --tests 'dev.mangaflow.experience.DiscoveryRuntimePreferencesTest'

@@ -55,6 +55,7 @@ import dev.mangaflow.ui.motion.MotionBusyIndicator
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTextButton
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import dev.mangaflow.ui.platform.PlatformNotices
 import java.awt.Window
 import java.util.concurrent.TimeUnit
@@ -147,7 +148,11 @@ class DesktopGameHost {
             if (closing || slot !in sessions) return@withLock false
             runCatching { slot.requestExit() }.getOrDefault(false)
         }
-        !slot.process.isAlive || requested && slot.process.waitFor(10, TimeUnit.SECONDS)
+        if (!slot.process.isAlive) return@withContext true
+        if (requested && slot.process.waitFor(10, TimeUnit.SECONDS)) return@withContext true
+        // Recheck the exact process at the timeout boundary: it may exit naturally
+        // just as the timed wait returns without a receipt.
+        !slot.process.isAlive
     }
 
     suspend fun release(): Boolean = withContext(NonCancellable + Dispatchers.IO) {
@@ -338,7 +343,8 @@ internal class GameViewport(
 }
 
 @Composable
-internal fun WindowsGameStage(viewport: GameViewport, title: String, elapsed: () -> Long, onRelease: () -> Unit) {
+internal fun WindowsGameStage(viewport: GameViewport, title: String, elapsed: () -> Long,
+    exit: GalSessionExit, onRelease: () -> Unit) {
     val host = LocalDesktopGameHost.current ?: return
     val fullscreen = LocalWindowFullscreen.current
     val currentFullscreen by rememberUpdatedState(fullscreen)
@@ -348,7 +354,7 @@ internal fun WindowsGameStage(viewport: GameViewport, title: String, elapsed: ()
     val problem = state.problem
     val fitted = state.fitted
     var leaving by remember(viewport) { mutableStateOf(false) }
-    var exiting by remember(viewport) { mutableStateOf(false) }
+    val exiting by exit.pending.collectAsState()
     var tooSmall by remember(view) { mutableStateOf(false) }
     var controlsFocused by remember(view) { mutableStateOf(false) }
     val controller = LocalWorkspaceControllerKeys.current
@@ -420,13 +426,17 @@ internal fun WindowsGameStage(viewport: GameViewport, title: String, elapsed: ()
                     GameWindowAction(if (exiting) "正在退出" else "退出游戏", Icons.Outlined.Close,
                         compact = compact || !besideTitle, enabled = !leaving && !exiting) {
                         if (!leaving && !exiting) {
-                            exiting = true
-                            scope.launch {
+                            scope.launch(start = CoroutineStart.UNDISPATCHED) {
                                 try {
-                                    if (host.exitGame(viewport)) onRelease()
-                                    else PlatformNotices.show("游戏进程还在运行。请在游戏中保存并确认退出后再试。")
-                                } finally {
-                                    exiting = false
+                                    when (exit.request()) {
+                                        GalSessionExitResult.EXITED -> onRelease()
+                                        GalSessionExitResult.STILL_RUNNING ->
+                                            PlatformNotices.show("游戏进程还在运行。请在游戏中保存并确认退出后再试。")
+                                        GalSessionExitResult.ALREADY_REQUESTED -> Unit
+                                    }
+                                } catch (cancel: CancellationException) { throw cancel }
+                                catch (_: Exception) {
+                                    PlatformNotices.show("未能确认退出。请在游戏窗口保存并退出。")
                                 }
                             }
                         }
