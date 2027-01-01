@@ -68,6 +68,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -180,6 +181,12 @@ private val IntRect.canPresentGame get() = width >= 64 && height >= 64
 
 internal data class GamePresentation(val fitted: Boolean = false, val problem: String? = null)
 
+// Slow startup must not require a second user action. A parked ordinary launch
+// is checked less often; delayed Unity keeps its existing startup cadence.
+internal suspend fun awaitLateGameWindowProbe(wake: ReceiveChannel<Unit>, delayed: Boolean, mounted: Boolean) {
+    withTimeoutOrNull(if (delayed || mounted) 700L else 2_000L) { wake.receive() }
+}
+
 internal class GameViewport(
     val process: Process, private val owner: Window,
     @Volatile private var port: WindowsGamePort?, private var delayed: Boolean,
@@ -264,10 +271,10 @@ internal class GameViewport(
                             else findGameWindow(process)
                         if (found == null) {
                             if (System.nanoTime() - searching > 20_000_000_000L) {
-                                presentation.value = GamePresentation(problem = "未找到可嵌入的画面。若游戏有启动设置，请先在游戏窗口完成。")
-                                // Keep a delayed Unity player reachable during a long load.
-                                if (delayed) withTimeoutOrNull(700L) { wake.receive() }
-                                else wake.receive()
+                                presentation.value = GamePresentation(problem = "暂未找到可嵌入的画面，正在继续连接。若游戏有启动设置，请先在游戏窗口完成。")
+                                // A slow ordinary startup can also become ready after this notice.
+                                // Layout/reconnect still wakes immediately; process exit cancels the watcher.
+                                awaitLateGameWindowProbe(wake, delayed, target() != null)
                             } else withTimeoutOrNull(55L) { wake.receive() }
                             continue
                         }

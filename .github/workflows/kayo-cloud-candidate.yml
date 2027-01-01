@@ -34,7 +34,7 @@ jobs:
         run: |
           chmod +x gradlew
           ./gradlew --no-daemon --console=plain --max-workers=2 -Pkotlin.daemon.jvmargs=-Xmx6g \
-            -PmangaRunDesktopTests=true :shared:desktopTest --tests 'dev.mangaflow.sync.GitHubReadingCryptoTest' --tests 'dev.mangaflow.sync.GitHubReadingRoundTest' --tests 'dev.mangaflow.galgame.GalSessionExitTest' --tests 'dev.mangaflow.galgame.GalWindowsCloseSmokeTest' --tests 'dev.mangaflow.anime.sources.AnimeMetadataPublicationTest' --tests 'dev.mangaflow.anime.sources.AnimeTagDirectoryRepositoryTest' --tests 'dev.mangaflow.experience.DiscoveryRuntimePreferencesTest'
+            -PmangaRunDesktopTests=true :shared:desktopTest --tests 'dev.mangaflow.sync.GitHubReadingCryptoTest' --tests 'dev.mangaflow.sync.GitHubReadingRoundTest' --tests 'dev.mangaflow.galgame.GalSessionExitTest' --tests 'dev.mangaflow.galgame.GalWindowProbeTest' --tests 'dev.mangaflow.galgame.GalWindowsCloseSmokeTest' --tests 'dev.mangaflow.anime.sources.AnimeMetadataPublicationTest' --tests 'dev.mangaflow.anime.sources.AnimeTagDirectoryRepositoryTest' --tests 'dev.mangaflow.experience.DiscoveryRuntimePreferencesTest'
       - name: Report native window close smoke receipt
         if: always()
         run: |
