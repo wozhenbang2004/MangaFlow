@@ -50,6 +50,16 @@ internal class ExpiredAnimeSearchPage : AnimeSourceException(
     DOUBAN_PROVIDER, AnimeSourceStage.SEARCH, "搜索分页已过期，请从第一页重新查找。",
 )
 
+/** The verified classification used by search and detail is disposable metadata. Publish
+ * its exact encoded value before waiting on a slow backing-file write. */
+internal suspend fun AnimeMetadataCache.publishDoubanSubjectForDisplay(
+    key: String, result: DoubanSubjectDocument, generation: Long,
+) {
+    val encoded = JSONObject().put("subject", AnimeDocumentCodec.subject(result.subject))
+        .put("animation", result.animation).toString()
+    writeForDisplay(key, encoded, generation)
+}
+
 /** A Douban subject owns one main view; playable sources are matched by the existing source layer. */
 class DoubanAnimeRepository(private val context: PlatformContext) {
     private var discoveryGate = DiscoveryRequestGate()
@@ -174,7 +184,7 @@ class DoubanAnimeRepository(private val context: PlatformContext) {
                 .put("next", document.nextUrl).put("error", value.error?.let { "部分资料未核实。" })
                 .put("items", JSONArray(items.map(AnimeDocumentCodec::subject))).toString()
             checkScope(requestedRoute, generation)
-            cache.write(key, encoded, generation)
+            cache.writeForDisplay(key, encoded, generation)
             rememberCursor(key, document.nextUrl, generation)
             checkScope(requestedRoute, generation)
             value
@@ -286,9 +296,7 @@ class DoubanAnimeRepository(private val context: PlatformContext) {
             requestedRoute, referer = "https://movie.douban.com/")
         checkScope(requestedRoute, generation)
         val result = DoubanAnimeParser.detail(response.text, response.url, id)
-        val encoded = JSONObject().put("subject", AnimeDocumentCodec.subject(result.subject))
-            .put("animation", result.animation).toString()
-        cache.write(detailKey(id, requestedRoute), encoded, generation)
+        cache.publishDoubanSubjectForDisplay(detailKey(id, requestedRoute), result, generation)
         checkScope(requestedRoute, generation)
         return result
     }

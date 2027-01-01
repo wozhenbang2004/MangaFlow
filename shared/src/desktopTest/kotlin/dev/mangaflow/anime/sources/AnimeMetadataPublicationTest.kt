@@ -1,6 +1,8 @@
 package dev.mangaflow.anime.sources
 
 import dev.mangaflow.platform.PlatformContext
+import dev.mangaflow.anime.AnimeDocumentCodec
+import dev.mangaflow.json.JSONObject
 import java.nio.file.Files
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CompletableDeferred
@@ -65,6 +67,42 @@ class AnimeMetadataPublicationTest {
             // The old shared lock would make both memory reads wait for disk.
             assertEquals("new result", cache.read("fresh")?.text)
             assertEquals("cached", cache.read("already-present")?.text)
+            assertFalse(turn.release.isCompleted)
+            turn.release.complete(Unit)
+            assertEquals(2, cache.auxiliaryOwner.snapshot().size)
+        }
+    }
+
+    @Test
+    fun decodedDoubanClassificationAndPageCanBePresentedDuringDelayedDisk() = runBlocking {
+        fixture { _, scope, cache, turn ->
+            val html = """
+                <html><head><title>验收动画</title></head><body>
+                <div id="content"><h1><span property="v:itemreviewed">验收动画</span></h1>
+                <div id="info"><span property="v:genre">动画</span></div></div>
+                </body></html>
+            """.trimIndent()
+            val decoded = DoubanAnimeParser.detail(html, animePublicUrl("https://movie.douban.com/subject/12345/"), "12345")
+            assertTrue(decoded.animation)
+            turn.delay.set(true)
+            // This is the actual encoded-publication path invoked by readSubject before
+            // searchWithPreview calls onVerified. No site or account is contacted.
+            val ready = scope.async {
+                cache.publishDoubanSubjectForDisplay("verified-subject", decoded, cache.generation)
+                decoded.subject
+            }
+            turn.entered.await()
+            val subject = withTimeout(3_000L) { ready.await() }
+            assertEquals("douban:12345", subject.id)
+            assertFalse(turn.release.isCompleted)
+            val cached = JSONObject(assertNotNull(cache.read("verified-subject")).text)
+            assertTrue(cached.getBoolean("animation"))
+            assertEquals(subject.id, AnimeDocumentCodec.subject(cached.getJSONObject("subject")).id)
+
+            // The final search page uses the same existing bounded publication mechanism.
+            val page = JSONObject().put("page", 1).put("verifiedId", subject.id).toString()
+            cache.writeForDisplay("verified-page", page, cache.generation)
+            assertEquals(page, cache.read("verified-page")?.text)
             assertFalse(turn.release.isCompleted)
             turn.release.complete(Unit)
             assertEquals(2, cache.auxiliaryOwner.snapshot().size)
