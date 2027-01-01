@@ -30,7 +30,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 
 private val guideSite = animePublicUrl("https://www.kungal.com/")
 private val guideId = Regex("[1-9][0-9]{0,18}")
@@ -299,14 +298,14 @@ private suspend fun <T> readGuide(context: PlatformContext, url: HttpUrl, parse:
     check(!galOffline(context))
     val routes = DownloadRoutingStore.get(context)
     val route = routes.sourceSnapshot(GUIDE_ROUTE)
-    val value = withTimeoutOrNull(15_000) {
+    val value = requireGalCatalogRead(context, "攻略请求超时。") {
         withGalReadLimit(GalSource.KUNGAL) {
             withContext(Dispatchers.Default) {
                 val http = AnimeHttp(GUIDE_ROUTE, route)
                 try { parse(http.json(url, AnimeSourceStage.METADATA, sameOriginRedirects = true)) } finally { http.close() }
             }
         }
-    } ?: error("攻略请求超时。")
+    }
     check(routes.sourceSnapshot(GUIDE_ROUTE) == route)
     Result.success(value)
 } catch (cancelled: CancellationException) {

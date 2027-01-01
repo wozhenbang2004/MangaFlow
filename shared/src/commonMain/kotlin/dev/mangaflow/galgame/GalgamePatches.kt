@@ -33,7 +33,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 
 private val moyuPatchSite = animePublicUrl("https://www.moyu.moe/")
 private val fanPatchSite = animePublicUrl("https://fan2d.top/")
@@ -503,9 +502,9 @@ private val GalPatchProvider.catalogue get() = GalSource.TWO_D_FAN.takeIf { this
 
 private suspend fun <T> runPatchLookup(context: PlatformContext, source: GalSource?, read: suspend () -> T): Result<T> = try {
     if (galOffline(context)) throw PatchOffline()
-    val value = withTimeoutOrNull(15_000L) {
+    val value = requireGalCatalogRead(context, "补丁来源请求超时。") {
         if (source == null) read() else withGalReadLimit(source, read = read)
-    } ?: error("补丁来源请求超时。")
+    }
     Result.success(value)
 } catch (cancelled: CancellationException) {
     throw cancelled

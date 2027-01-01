@@ -133,7 +133,7 @@ enum class ExperienceRuntimeField(
     DOUBAN_SEARCH_BUDGET("豆瓣校验总等待", "秒", ExperienceRuntimeGroup.DISCOVERY, help = "含首列表和详情分类核验的整体预算；统一搜索另保留6秒收尾，外层最低24秒。"),
     DOUBAN_DETAIL_READ("豆瓣资料读取等待", "秒", ExperienceRuntimeGroup.DISCOVERY, help = "豆瓣番剧详情与目录的单次请求等待。"),
     DOUBAN_DETAIL_PARALLEL("豆瓣详情核验并发", "个", ExperienceRuntimeGroup.DISCOVERY, help = "同时核验番剧类别的实际请求数。"),
-    GAL_CATALOG_READ("游戏来源读取等待", "秒", ExperienceRuntimeGroup.DISCOVERY, help = "默认15秒保留各来源原12–15秒时限；修改后按指定值读取。含排队的外层至少18秒，保留3秒余量。"),
+    GAL_CATALOG_READ("游戏来源读取等待", "秒", ExperienceRuntimeGroup.DISCOVERY, help = "默认15秒保留各来源原12–15秒时限；修改后按指定值读取，包括公开攻略和补丁资料查询。发现搜索排队外层至少18秒，保留3秒余量。"),
     GAL_DISCOVERY_PARALLEL("游戏发现来源并发", "个", ExperienceRuntimeGroup.DISCOVERY, minimum = 0, help = "同时加载的 Galgame 发现来源数。0 使用全部启用来源。"),
     GAL_DISCOVERY_FRESH("游戏发现新鲜期", "分钟", ExperienceRuntimeGroup.DISCOVERY, minimum = 0, help = "公开发现结果的复用时长；0 下次打开重新读取，不清空当前画面。"),
     GAL_DISCOVERY_RETRY("游戏发现失败重查", "秒", ExperienceRuntimeGroup.DISCOVERY, minimum = 0, help = "失败结果再次打开时的最短复用等待，不绕过来源冷却或授权拒绝。"),

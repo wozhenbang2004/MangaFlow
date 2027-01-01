@@ -49,3 +49,12 @@ internal suspend fun <T> withGalCatalogReadBudget(
 
 internal suspend fun <T> withGalCatalogQueueBudget(context: PlatformContext, read: suspend () -> T): T? =
     withTimeoutOrNull(galCatalogQueueBudgetMillis(ExperiencePolicyStore.get(context).state.value.runtime)) { read() }
+
+/** A required public catalogue lookup keeps its caller's timeout error and external cancellation. */
+internal suspend fun <T> requireGalCatalogRead(
+    runtime: ExperienceRuntimePreferences, timeoutMessage: String, read: suspend () -> T,
+): T = withGalCatalogReadBudget(runtime, read = read) ?: error(timeoutMessage)
+
+internal suspend fun <T> requireGalCatalogRead(
+    context: PlatformContext, timeoutMessage: String, read: suspend () -> T,
+): T = requireGalCatalogRead(ExperiencePolicyStore.get(context).state.value.runtime, timeoutMessage, read)

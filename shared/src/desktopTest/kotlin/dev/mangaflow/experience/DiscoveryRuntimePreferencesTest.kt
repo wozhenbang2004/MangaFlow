@@ -6,6 +6,7 @@ import dev.mangaflow.anime.readAnimeIndexWithinBudget
 import dev.mangaflow.galgame.galCatalogReadMillis
 import dev.mangaflow.galgame.galCatalogQueueBudgetMillis
 import dev.mangaflow.galgame.withGalCatalogReadBudget
+import dev.mangaflow.galgame.requireGalCatalogRead
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
@@ -172,6 +173,43 @@ class DiscoveryRuntimePreferencesTest {
             val entered = CompletableDeferred<Unit>()
             val cancelled = launch {
                 withGalCatalogReadBudget<String>(defaults) {
+                    entered.complete(Unit)
+                    awaitCancellation()
+                }
+            }
+            entered.await()
+            cancelled.cancelAndJoin()
+            assertTrue(cancelled.isCancelled)
+        }
+    }
+
+    @Test
+    fun requiredGalGuideAndPatchLookupsUseTheSavedReadBudgetAndKeepTheirErrors() = runBlocking {
+        withTimeout(12_000L) {
+            val defaults = ExperienceRuntimePreferences()
+            val short = runtimePreferencesFromJson(
+                ExperienceRuntimeField.GAL_CATALOG_READ.withValue(defaults, 1).toJson())
+            val long = runtimePreferencesFromJson(
+                ExperienceRuntimeField.GAL_CATALOG_READ.withValue(defaults, 3).toJson())
+            val messages = listOf("攻略请求超时。", "补丁来源请求超时。")
+            // Both real call sites use this required-read wrapper. The request here is
+            // controlled and does not open a site, download a patch, or use an account.
+            for (message in messages) {
+                val failed = assertFailsWith<IllegalStateException> {
+                    requireGalCatalogRead(short, message) {
+                        delay(1_350L)
+                        "late"
+                    }
+                }
+                assertEquals(message, failed.message)
+                assertEquals("usable", requireGalCatalogRead(long, message) {
+                    delay(1_350L)
+                    "usable"
+                })
+            }
+            val entered = CompletableDeferred<Unit>()
+            val cancelled = launch {
+                requireGalCatalogRead<String>(long, messages.first()) {
                     entered.complete(Unit)
                     awaitCancellation()
                 }
