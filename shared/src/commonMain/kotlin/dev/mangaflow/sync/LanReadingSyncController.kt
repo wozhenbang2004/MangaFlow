@@ -97,6 +97,8 @@ internal class LanReadingSyncController(
     private val lifecycle = Mutex()
     private val transactions = Mutex()
     private val githubRound = GitHubReadingRound(transactions)
+    private val githubHistoryTracker = GitHubReadingHistoryTracker(::wallTimeMillis)
+    val githubHistory = githubHistoryTracker.state
     private val ready = atomic(false)
     private val pairingRetryDeviceId = atomic<String?>(null)
     private var ownId = ""
@@ -566,6 +568,16 @@ internal class LanReadingSyncController(
     /** The cloud transport shares the same durable local ledger and conflict reviewer as LAN.
      * It does not need local discovery, a LAN pairing, or any source account credential. */
     internal suspend fun synchronizePrivateGitHub(repository: String, token: String, key: String): String =
+        when (githubHistoryTracker.record { synchronizePrivateGitHubRound(repository, token, key) }) {
+            GitHubReadingRoundResult.ALIGNED ->
+                "本次读取的加密记录已对齐，远端无需写入。"
+            GitHubReadingRoundResult.COMMITTED ->
+                "GitHub 已确认本次加密同步提交。本机待确认冲突及同步期间的新记录仍保留，可再次同步。"
+            GitHubReadingRoundResult.COMMITTED_PREVIOUS_SCOPE ->
+                "GitHub 已确认先前范围的提交，但当前同步范围已变化。本机记录仍保留，请按当前范围再次同步。"
+        }
+
+    private suspend fun synchronizePrivateGitHubRound(repository: String, token: String, key: String): GitHubReadingRoundResult =
         withContext(Dispatchers.IO) {
             if (!githubReadingSyncAvailable || !_state.value.supported) throw GitHubReadingSyncFailure("此平台暂不支持 GitHub 加密同步。")
             if (!ready.value || !Regex("[a-f0-9]{64}").matches(ownId))
@@ -573,7 +585,7 @@ internal class LanReadingSyncController(
             val session = GitHubReadingSession(repository, token, key)
             var localChangesMayExist = false
             try {
-                when (githubRound.synchronize(
+                githubRound.synchronize(
                     read = session::read,
                     write = session::write,
                     prepare = { remote ->
@@ -641,14 +653,7 @@ internal class LanReadingSyncController(
                         if (!current()) throw GitHubReadingSyncFailure("同步范围已变化，未向 GitHub 写入，请重试。")
                         GitHubReadingPlan(payload, ::current)
                     },
-                )) {
-                    GitHubReadingRoundResult.ALIGNED ->
-                        "本次读取的加密记录已对齐，远端无需写入。"
-                    GitHubReadingRoundResult.COMMITTED ->
-                        "GitHub 已确认本次加密同步提交。本机待确认冲突及同步期间的新记录仍保留，可再次同步。"
-                    GitHubReadingRoundResult.COMMITTED_PREVIOUS_SCOPE ->
-                        "GitHub 已确认先前范围的提交，但当前同步范围已变化。本机记录仍保留，请按当前范围再次同步。"
-                }
+                )
             } catch (failure: CancellationException) { throw failure }
             catch (failure: GitHubReadingSyncFailure) {
                 if (!localChangesMayExist) throw failure

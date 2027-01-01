@@ -43,6 +43,7 @@ import dev.mangaflow.platform.formatInstantMillis
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.sync.LanBackgroundReceiveSetting
 import dev.mangaflow.sync.GitHubReadingSyncFailure
+import dev.mangaflow.sync.GitHubReadingAttemptStatus
 import dev.mangaflow.sync.githubReadingSyncAvailable
 import dev.mangaflow.sync.newGitHubReadingKey
 import dev.mangaflow.sync.LanReadingConflict
@@ -521,10 +522,26 @@ private class GitHubReadingEditor {
     var running: Job? = null
 }
 
+private fun GitHubReadingAttemptStatus.label(): String = when (this) {
+    GitHubReadingAttemptStatus.RUNNING -> "正在同步"
+    GitHubReadingAttemptStatus.ALIGNED -> "已对齐"
+    GitHubReadingAttemptStatus.COMMITTED -> "提交已确认"
+    GitHubReadingAttemptStatus.PREVIOUS_SCOPE -> "先前范围已确认"
+    GitHubReadingAttemptStatus.UNCONFIRMED -> "结果未确认"
+}
+
 @Composable
 private fun GitHubReadingPanel(controller: LanReadingSyncController, state: LanReadingSyncState,
     editor: GitHubReadingEditor, scope: CoroutineScope, accepting: () -> Boolean) {
-    SettingsDisclosure("GitHub 加密同步", "可选公网 · 手动合并", Icons.Outlined.Link, editor.expanded,
+    val history by controller.githubHistory.collectAsStateWithLifecycle()
+    val latest = history.latest
+    val summary = when {
+        editor.cancelling -> "公网 · 正在停止等待"
+        latest?.status == GitHubReadingAttemptStatus.RUNNING || editor.busy -> "公网 · 正在同步"
+        latest != null -> "公网 · 上次${latest.status.label()}"
+        else -> "可选公网 · 手动合并"
+    }
+    SettingsDisclosure("GitHub 加密同步", summary, Icons.Outlined.Link, editor.expanded,
         { if (!editor.busy && accepting()) editor.expanded = !editor.expanded }) {
         val colors = MaterialTheme.colorScheme
         val editable = !editor.busy && state.supported
@@ -533,6 +550,14 @@ private fun GitHubReadingPanel(controller: LanReadingSyncController, state: LanR
             style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
         Text("GitHub 令牌只用于官方 API 身份验证。请创建仅限该仓库、Contents 读写权限的细粒度令牌。先在第一台设备生成密钥，安全保存，并在其他设备输入完全相同的密钥。关闭窗口后输入会清除。GitHub 保留加密提交历史，密钥丢失将无法解密。",
             style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+        history.lastConfirmed?.let { receipt ->
+            Text("本次应用运行最近确认 · ${receipt.status.label()} · ${formatInstantMillis(receipt.at, "MM-dd HH:mm")}。仅代表当时的记录和同步范围。",
+                style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+        }
+        if (latest?.status == GitHubReadingAttemptStatus.UNCONFIRMED && editor.message == null) {
+            Text("最近一次公网同步未取得明确回执；再次同步会先读取远端核对。",
+                style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+        }
         if (!state.supported) Text("此设备尚无支持的本机同步身份，GitHub 同步暂不可用。",
             style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
         MotionTextButton(onClick = {

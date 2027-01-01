@@ -3,6 +3,7 @@ package dev.mangaflow.sync
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -327,6 +328,118 @@ class GitHubReadingRoundTest {
             assertEquals(GitHubReadingRoundResult.ALIGNED, second.await())
             assertEquals(2, reads)
             assertEquals(1, writes)
+        }
+    }
+
+    @Test
+    fun receiptHistoryDistinguishesVerifiedOutcomesFromFailureAndCancellation() = runBlocking {
+        withTimeout(10_000L) {
+            var clock = 100L
+            val history = GitHubReadingHistoryTracker { ++clock }
+            val round = GitHubReadingRound(Mutex())
+            var remote = GitHubReadingDocument("initial", "1".repeat(40))
+            var wanted = "initial"
+            var allowed = true
+            var changeScope = false
+            var failed = false
+            var suspendRead = false
+            val waiting = CompletableDeferred<Unit>()
+            suspend fun sync() = history.record {
+                round.synchronize(
+                    read = {
+                        if (failed) throw GitHubReadingSyncFailure("fixture read failure")
+                        if (suspendRead) { waiting.complete(Unit); awaitCancellation() }
+                        remote
+                    },
+                    prepare = { GitHubReadingPlan(wanted) { allowed } },
+                    write = { payload, expected, scopeAllowed ->
+                        assertSame(remote, expected)
+                        assertTrue(scopeAllowed())
+                        remote = GitHubReadingDocument(payload, "2".repeat(40))
+                        if (changeScope) allowed = false
+                    },
+                )
+            }
+
+            assertEquals(GitHubReadingRoundResult.ALIGNED, sync())
+            val aligned = history.state.value.lastConfirmed
+            assertEquals(GitHubReadingAttemptStatus.ALIGNED, aligned?.status)
+            assertEquals(102L, aligned?.at)
+            wanted = "new"
+            assertEquals(GitHubReadingRoundResult.COMMITTED, sync())
+            assertEquals(GitHubReadingAttemptStatus.COMMITTED, history.state.value.lastConfirmed?.status)
+
+            wanted = "old-scope"
+            changeScope = true
+            assertEquals(GitHubReadingRoundResult.COMMITTED_PREVIOUS_SCOPE, sync())
+            val prior = history.state.value.lastConfirmed
+            assertEquals(GitHubReadingAttemptStatus.PREVIOUS_SCOPE, prior?.status)
+            assertEquals(106L, prior?.at)
+
+            failed = true
+            assertIs<GitHubReadingSyncFailure>(runCatching { sync() }.exceptionOrNull())
+            assertEquals(GitHubReadingAttemptStatus.UNCONFIRMED, history.state.value.latest?.status)
+            assertEquals(prior, history.state.value.lastConfirmed)
+
+            failed = false
+            suspendRead = true
+            val cancelled = launch(start = CoroutineStart.UNDISPATCHED) { sync() }
+            waiting.await()
+            assertEquals(GitHubReadingAttemptStatus.RUNNING, history.state.value.latest?.status)
+            cancelled.cancelAndJoin()
+            assertTrue(cancelled.isCancelled)
+            assertEquals(GitHubReadingAttemptStatus.UNCONFIRMED, history.state.value.latest?.status)
+            assertEquals(prior, history.state.value.lastConfirmed)
+        }
+    }
+
+    @Test
+    fun olderCancelledRoundCannotReplaceTheNewerAttemptHistory() = runBlocking {
+        withTimeout(10_000L) {
+            var clock = 100L
+            val history = GitHubReadingHistoryTracker { ++clock }
+            val round = GitHubReadingRound(Mutex())
+            val firstEntered = CompletableDeferred<Unit>()
+            val secondEntered = CompletableDeferred<Unit>()
+            val finish = CompletableDeferred<Unit>()
+            val first = launch(start = CoroutineStart.UNDISPATCHED) {
+                history.record {
+                    round.synchronize(
+                        read = { firstEntered.complete(Unit); awaitCancellation() },
+                        prepare = { error("Canceled read cannot prepare") },
+                        write = { _, _, _ -> error("Canceled read cannot write") },
+                    )
+                }
+            }
+            firstEntered.await()
+            val second = async(start = CoroutineStart.UNDISPATCHED) {
+                history.record {
+                    round.synchronize(
+                        read = {
+                            secondEntered.complete(Unit)
+                            finish.await()
+                            GitHubReadingDocument("snapshot", "3".repeat(40))
+                        },
+                        prepare = { GitHubReadingPlan("snapshot") { true } },
+                        write = { _, _, _ -> error("Aligned snapshot cannot write") },
+                    )
+                }
+            }
+            try {
+                val latest = history.state.value.latest
+                assertEquals(2L, latest?.id)
+                assertEquals(GitHubReadingAttemptStatus.RUNNING, latest?.status)
+                first.cancelAndJoin()
+                secondEntered.await()
+                assertEquals(latest, history.state.value.latest)
+                finish.complete(Unit)
+                assertEquals(GitHubReadingRoundResult.ALIGNED, second.await())
+                assertEquals(2L, history.state.value.lastConfirmed?.id)
+                assertEquals(GitHubReadingAttemptStatus.ALIGNED, history.state.value.latest?.status)
+            } finally {
+                finish.complete(Unit)
+                first.cancelAndJoin()
+            }
         }
     }
 }
