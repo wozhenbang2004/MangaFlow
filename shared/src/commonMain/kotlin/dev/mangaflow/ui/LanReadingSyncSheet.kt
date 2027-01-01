@@ -556,9 +556,9 @@ private fun GitHubReadingPanel(controller: LanReadingSyncController, state: LanR
                 Text(if (editor.revealKey) "隐藏密钥" else "显示密钥")
             }
         }
-        SettingsToggle("一起同步番剧与网盘选片偏好", state.animeEnabled, Icons.Outlined.Link,
+        SettingsToggle("番剧与网盘选片偏好（局域网 / GitHub 共用）", state.animeEnabled, Icons.Outlined.Link,
             enabled = editable && state.supported, onCheckedChange = controller::setAnimeEnabled)
-        Text("此范围同时适用于局域网；关闭番剧同步不会清除远端已有番剧记录。",
+        Text("开关同时影响局域网和 GitHub 的番剧同步范围；关闭不会清除远端已有番剧记录。",
             style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
         MotionButton(onClick = {
             if (!accepting() || !state.supported || editor.busy || editor.repository.isBlank() || editor.token.isBlank() || editor.key.isBlank())
